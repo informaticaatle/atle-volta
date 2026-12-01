@@ -1,0 +1,60 @@
+VOLTAR A ATLE INTEIRA NUMA VPS NOVA — 5 PASSOS
+==============================================
+Para quando a VPS da Atle morrer (ou para um ensaio). Leva umas 2 horas, quase tudo sozinho.
+Você só precisa de DUAS coisas do gerenciador de senhas da Atle: a LINHA DA VOLTA (o comando do passo 3) e a SENHA DOS BACKUPS.
+
+PASSO 1 — CRIAR A VPS
+   No painel do provedor, crie uma VPS nova:
+   · sistema: Ubuntu 24.04 (ou 22.04)
+   · memória: 8 GB ou mais
+   · disco: 100 GB ou mais
+   Anote o IP dela e a senha do root que o painel mostrar.
+
+PASSO 2 — ENTRAR NELA
+   No Windows, abra o «Prompt de Comando» e digite (troque pelo IP novo):
+        ssh root@IP-DA-VPS-NOVA
+   Ele pergunta «yes/no»: digite yes e Enter. Depois digite a senha do root do painel e Enter.
+   (A senha não aparece enquanto você digita. É normal.)
+
+PASSO 3 — COLAR O COMANDO
+   Copie esta linha inteira (ela também está no gerenciador de senhas, como «linha da volta»), cole na tela preta
+   (botão direito do mouse) e aperte Enter:
+
+curl -fsSL https://raw.githubusercontent.com/informaticaatle/atle-volta/2dac1d769029aa3a74882bd8b35ab987d3a5f8a4/volta.sh -o volta.sh && bash volta.sh
+
+   É só um ensaio? Use o mesmo comando com --teste no fim:  … && bash volta.sh --teste
+   No ensaio, nada sai dos sistemas para a internet: nenhum e-mail, WhatsApp ou cobrança de verdade.
+
+   O link é FIXADO NUM COMMIT (aquele número comprido no meio): o que ele baixa não muda depois de publicado. Ele
+   confere cada arquivo pelo sha256 escrito na hora da publicação. Se algo não bater, ele tenta de novo e, se
+   continuar, diz o que fazer: rodar o mesmo comando outra vez ou usar o guia manual (LEIA-ME-VOLTA.txt, na raiz
+   do Google Drive dos backups).
+   (Quem cuida da TI: a linha sai do «bash /opt/atle/cron/volta-bootstrap/publicar_volta.sh» e fica em
+    /var/lib/atle/foto/volta-link.txt. Publicou de novo? A linha muda: atualize o gerenciador no mesmo dia.)
+
+PASSO 4 — DIGITAR A SENHA DOS BACKUPS
+   Ele pede a senha UMA vez. Cole a senha dos backups e aperte Enter. Ela não aparece na tela.
+   Se estiver errada, ele avisa e pede de novo.
+
+O QUE ELE VOLTA
+   A «foto da máquina inteira» mais nova, COMPLETA E SEM ERRO, do Google Drive (atle-backups/foto: feita às 00h40 e
+   12h40 de Brasília e conferida todo dia). Uma foto que terminou com erro nunca é escolhida sozinha.
+   Tudo de uma hora só: arquivos, imagens prontas, volumes, bancos com as contas e as contagens.
+   Uma foto de outro dia (dia de Brasília):  … && bash volta.sh --data AAAAMMDD
+   Se a foto falhar, o caminho antigo (os pacotes de cada sistema) continua de reserva:  … && bash volta.sh --pacotes
+
+PASSO 5 — ESPERAR E TROCAR O IP NA CLOUDFLARE
+   Agora é esperar. Cada etapa termina com ✅ (deu certo) ou 🔴 (deu errado, e ele diz o que fazer).
+   A internet caiu ou a janela fechou? Entre de novo (passo 2) e digite:  atle-volta-total
+   Ele continua de onde parou. Um sistema ficou 🔴? O resumo mostra o comando para tentar só ele de novo.
+   No fim aparece o RESUMO:
+   · cada sistema em verde ou vermelho, e quanto tempo cada parte levou;
+   · a lista de domínios e o IP novo. Na Cloudflare (DNS), troque o IP de cada domínio da lista pelo IP novo.
+   · NÃO troque o DNS se foi um ensaio (--teste).
+   Quando tudo estiver verde, o DNS apontar para a VPS nova e a VPS antiga estiver DESLIGADA, digite:
+        atle-volta-total --ligar
+   Isso liga os avisos, os e-mails, os robôs e o backup no Google Drive. Antes disso, ficam desligados de propósito.
+
+SE DER ERRADO
+   O registro de tudo fica em /var/log/atle/volta-total-<data>.log. Mande esse arquivo para quem cuida da TI.
+   O guia completo (e o caminho manual, à mão) é o LEIA-ME-VOLTA.txt, na raiz do Google Drive dos backups.
