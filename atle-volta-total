@@ -1,0 +1,1975 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+# atle-volta-total — transforma uma VPS Ubuntu NOVA E VAZIA numa cópia da VPS de produção da Atle, no último backup
+# do Google Drive, com UM comando. Pedido do titular (01/12/2026): «como se fosse uma "foto" do último estado
+# funcional dela, restaurar de forma fácil e sem complicações, de forma que uma criança conseguiria».
+#
+# DOIS CAMINHOS (01/12/2026):
+#   · A FOTO (o PRINCIPAL, padrão): a «foto da máquina inteira» do restic (gdrive:atle-backups/foto, feita pelo foto.sh
+#     às 00h40 e 12h40 de Brasília, conferida todo dia pelo foto_confere.sh). Tudo de uma hora só; as imagens vêm prontas
+#     (docker load: nada é construído); os volumes e os bancos com sha256 e contagens. Ver o bloco «A VOLTA PELA FOTO».
+#   · OS PACOTES (a RESERVA): --pacotes — os .tar.gz.gpg/.sql.gz.gpg de cada sistema (o caminho de antes, descrito abaixo).
+#
+# COMO USAR (como root, numa VPS nova; o volta.sh da pasta volta-bootstrap já faz isto):
+#   atle-volta-total                 faz tudo pela FOTO mais nova, da etapa a até a i. Parou no meio? Rode de novo: ele continua.
+#   atle-volta-total --foto <rodada> uma foto exata (o nome que «atle-foto lista» mostra, ex.: 20261201-150000)
+#   atle-volta-total --pacotes       o caminho de reserva: os pacotes de cada sistema (as etapas abaixo)
+#   atle-volta-total --teste         VPS DE TESTE (ensaio): os sistemas sobem, mas NADA sai deles para a internet
+#                                    (nem e-mail, SMS, WhatsApp, Meta, Asaas, Telegram); agendamentos desligados.
+#   atle-volta-total --so <chave>    volta só um sistema (o que ficou vermelho). Ex.: atle-volta-total --so clinic
+#   atle-volta-total --data AAAAMMDD a foto de um dia: a mais nova, completa e sem erro, ATÉ aquele dia (de Brasília)
+#   atle-volta-total --ate-etapa <a…i>  para depois daquela etapa
+#   atle-volta-total --plano         só mostra o plano (sistemas, ordem, tamanhos, disco). Não muda nada.
+#   atle-volta-total --quadro        confere de novo (saúde, Caddy de cada domínio, DNS) e refaz o quadro .html
+#   atle-volta-total --ligar         depois de conferir tudo: liga agendamentos, vigias e o envio ao Drive
+#   atle-volta-total --de-novo       esquece o que já fez (não apaga nada) e refaz. Com --so, só daquele sistema.
+#
+# AS ETAPAS (cada uma termina com ✅ ou 🔴, e o tempo dela vai para o resumo):
+#   a. a máquina   — Ubuntu 22.04/24.04, root, disco e memória; recusa máquina que já tem sistemas (nunca a produção)
+#   b. programas   — Docker (repositório oficial), rclone, gpg, jq, rsync, git, fail2ban, memória de troca
+#   c. a senha     — pede UMA coisa: a senha dos backups. A chave do Google vem cifrada com ela (gdrive-backup.json.gpg)
+#   d. o Drive     — rclone SÓ DE LEITURA (scope drive.readonly) no Drive compartilhado; mede o tamanho da foto
+#   e. o servidor  — o pacote «servidor» e o cofre de chaves; cada coisa no lugar; o netplan antigo fica de lado
+#   f. infraestrutura — a rede atle-network (mesma faixa), Caddy, atle-postgres, atle-mariadb, redis, minio
+#   g. os sistemas — um por vez, na ordem: código (pacote «sistema») → banco (num banco vazio) → imagem construída do
+#                    código → arquivos (com o sistema parado) → sobe → saúde. Um que falha não para os outros.
+#   h. agendamentos — cron.d e systemd no lugar, com o que fala para fora DESLIGADO até o --ligar
+#   i. o quadro    — POR SISTEMA, verde/vermelho: (1) banco igual à foto (.contagens), (2) contêineres + a saúde do
+#                    atualizar.sh, (3) arquivos de volta (sha256 arquivo por arquivo), (4) o Caddy daqui serve cada
+#                    domínio (curl --resolve <domínio>:443:127.0.0.1), (5) para onde o DNS aponta HOJE e se a VPS
+#                    está pronta para trocar; o tempo de cada etapa; o mesmo quadro em /var/log/atle/volta-total-AAAAMMDD.html
+#
+# REGRAS DESTE SCRIPT
+#   · Só escreve na máquina onde roda. No Google Drive ele só LÊ (o rclone é configurado só de leitura): a VPS nova
+#     nunca grava por cima do backup da produção. O --ligar troca para leitura e escrita, com confirmação.
+#   · Nunca mostra nem grava no registro a senha, a chave do Google ou um .env.
+#   · Registro de tudo: /var/log/atle/volta-total-AAAAMMDD.log. Estado (para continuar): /var/lib/atle/volta-total.
+#   · As fontes da verdade: o catálogo /opt/atle/cron/backups.conf e o inventário
+#     /var/lib/atle/backups/inventario/docker-inspect.json (os dois vêm no pacote «servidor»).
+#   · A bateria que prova o que dá para provar sem VPS nova: /opt/atle/cron/teste_atle_volta_total.sh
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+umask 077
+export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+
+VT_VERSAO="3 (01/12/2026: só foto sem erro, plano B das imagens, dados internos fora do script)"
+REMOTO=${ATLE_VT_REMOTO:-gdrive:atle-backups}
+SENHA=${ATLE_VT_SENHA:-/root/.atle_backup_pass}
+# 🔒 OS DADOS INTERNOS NÃO MORAM AQUI (este script vai para um repositório PÚBLICO): o Drive compartilhado, o IP da
+#    VPS antiga e a tabela de reserva das contas dos bancos ficam em volta-privado.json — na produção ao lado deste
+#    script (/opt/atle/cron) e, na VPS nova, CIFRADO junto com a chave do Google no gdrive-backup.json.gpg (montar.sh):
+#    só a senha dos backups abre. A senha é conferida ABRINDO essa chave (nada do tamanho dela fica aqui).
+TEAM_DRIVE=${ATLE_VT_TEAM_DRIVE:-}; IP_ANTIGO=${ATLE_VT_IP_ANTIGO:-}; CONTAS_MYSQL=""; PRIVILEGIOS_SQL=""
+CHAVE_GOOGLE=${ATLE_VT_CHAVE_GOOGLE:-/root/.config/rclone/gdrive-backup.json}
+RCLONE_CONF=${RCLONE_CONFIG:-/root/.config/rclone/rclone.conf}
+ESTADO=${ATLE_VT_ESTADO:-/var/lib/atle/volta-total}
+VT_RAIZ=${ATLE_VT_RAIZ:-}                               # vazio = a raiz da máquina; a bateria usa uma pasta de ensaio
+CATALOGO=${ATLE_VT_CATALOGO:-/opt/atle/cron/backups.conf}
+INV=${ATLE_VT_INVENTARIO:-/var/lib/atle/backups/inventario}
+AQUI=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+PESADO=(flock /tmp/atle-pesado.lock nice -n 10)        # o que pesa (build, carga de banco) corre um por vez e baixinho
+VT_PRIVADO_DE=""
+
+# ── a ordem dos sistemas ─────────────────────────────────────────────────────────────────────────────────────────────
+# O Admin primeiro (é o login de todos), o People antes do Communicator (o repasse), e o resto na ordem do catálogo.
+# Chave que estiver no catálogo e não aqui entra no fim, na ordem do catálogo: nada fica de fora.
+ORDEM_PREFERIDA="admin people communicator performance consultas flow avalia go clinic condominium credencial dominio-ponte automacoes"
+
+# ── como cada imagem é construída (a mesma receita do atualizar.sh/publicar.sh) ─────────────────────────────────────
+# chave|serviço no compose|contexto|Dockerfile (dentro do contexto)|imagem
+# 🔴 People, Performance, Communicator, GO, Clinic, Condominium e Avalia saem do clone de produção (/opt/atle/prod/…),
+#    como no atualizar.sh. O `build:` do compose de alguns aponta para um clone velho (apps/<app>/app): um
+#    `docker compose up --build` publicaria código antigo (02/09/2026 regrediu a produção 19 dias assim).
+RECEITAS="
+performance|performance-backend|/opt/atle/prod/performance|deploy/performance/Dockerfile|atle/performance-backend:latest
+people|people|/opt/atle/prod/people|Dockerfile|atle/people-backend:latest
+communicator|communicator|/opt/atle/prod/communicator|Dockerfile|atle/communicator-backend:latest
+admin|admin|/opt/atle/apps/admin|Dockerfile|atle/admin-backend:latest
+go|atle-go-backend|/opt/atle/prod/go|deploy/atle-go/Dockerfile|atle/atle-go-backend:latest
+clinic|clinic-backend|/opt/atle/prod/clinic|deploy/atle-clinic/Dockerfile|atle/clinic-backend:latest
+condominium|condominium-backend|/opt/atle/prod/condominium|deploy/condominium/Dockerfile|atle/condominium-backend:latest
+avalia|avalia-backend|/opt/atle/prod/avalia|Dockerfile|atle/avalia-backend:latest
+flow|flow-backend|/opt/atle/apps/flow/app|deploy/flow/Dockerfile|atle/flow-backend:latest
+credencial|credencial-backend|/opt/atle/apps/credencial/app|deploy/credencial/Dockerfile|atle/credencial-backend:latest
+"
+
+# ── as contas dos bancos MySQL/MariaDB (o dump não leva usuário nem senha) ───────────────────────────────────────────
+# 🔑 CAMINHO PRINCIPAL: as contas EXATAS vêm da foto (bancos/<servidor>/_contas.sql) ou do cofre (chaves/contas-dos-
+#    bancos/<servidor>.sql): CREATE USER IF NOT EXISTS com o hash da senha + os GRANTs. A RESERVA, para um cofre de antes
+#    de 01/12/2026, é a tabela CONTAS_MYSQL (chave|servidor|usuário[@host]|de onde vem a senha|bancos|privilégios) e a
+#    lista PRIVILEGIOS_SQL (chave:arquivo privilegios.sql): as duas vêm do volta-privado.json (ver acima), nunca daqui.
+carregar_privado() { # lê o volta-privado.json (o primeiro que existir); 1 = nenhum
+  local f
+  for f in "${ATLE_VT_PRIVADO:-}" "$ESTADO/volta-privado.json" "$AQUI/volta-privado.json" /opt/atle/cron/volta-privado.json; do
+    [ -n "$f" ] && [ -s "$f" ] || continue
+    eval "$(python3 -I - "$f" "${ATLE_VT_TEAM_DRIVE:-}" "${ATLE_VT_IP_ANTIGO:-}" <<'PY'
+import json, shlex, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+td, ip = sys.argv[2] or d.get("team_drive", ""), sys.argv[3] or d.get("ip_antigo", "")
+for k, v in (("TEAM_DRIVE", td), ("IP_ANTIGO", ip), ("CONTAS_MYSQL", d.get("contas_mysql", "")), ("PRIVILEGIOS_SQL", d.get("privilegios_sql", ""))):
+    print("%s=%s" % (k, shlex.quote(str(v))))
+PY
+)" || continue
+    VT_PRIVADO_DE=$f; return 0
+  done
+  return 1
+}
+
+# ── agendamentos (etapa h) ───────────────────────────────────────────────────────────────────────────────────────────
+# Linhas do cron.d que ficam LIGADAS na volta de verdade (sem --teste): só o que é local (backup na própria máquina,
+# selo de auditoria, expirar/purgar). Todo o resto (avisos, e-mails, webhooks, financeiro, Meta, vigia, envio ao
+# Drive, atualizações do GitHub) volta DESLIGADO com a marca «#atle-volta-desligado# », até o --ligar.
+CRON_LOCAIS='backup_bancos\.sh|backup_arquivos\.sh|confere_backups_proprios|medir_memoria|limpa_scratchpads|selar_auditoria|expirar_reservas|expirar_acessos|purgar_biometria|purgar_acessos|rotina_retencao|expurgo\.php|scripts/backup\.php|copia_de_seguranca\.sh|backup_credencial\.sh|backup_dominio_ponte\.sh'
+MARCA_CRON='#atle-volta-desligado# '
+# unidades systemd que estavam LIGADAS na produção (medido em 01/12/2026; os links .wants não vão no pacote)
+SYSTEMD_PRODUCAO="atle-foto.timer atle-foto-confere.timer atle-admin-auditoria.timer atle-admin-coleta.timer atle-admin-exportar.timer atle-atualizacoes-vigia.service atle-backups-executor.path atle-backups-executor.timer atle-backups-inventario.timer atle-backups-naofuieu.service atle-backups-rotinas.timer atle-backups-varredura.timer atle-backups-ver-senha.path atle-cofre-chaves.timer atle-expurgo-relatorio.timer atle-resumo-conexoes.timer atle-vigia-webhook.timer cenr-backup.timer cenr-rematricula.service siga-consultas.timer"
+# as que ligam já na volta de verdade (locais); as outras esperam o --ligar
+SYSTEMD_LOCAIS="atle-admin-auditoria.timer atle-backups-inventario.timer atle-backups-naofuieu.service atle-backups-executor.path atle-backups-executor.timer atle-backups-ver-senha.path cenr-backup.timer cenr-rematricula.service siga-consultas.timer"
+
+# ── o que NÃO volta de propósito (ensaio e sandbox: não estão no catálogo de backups) ──────────────────────────────
+NAO_VOLTAM_BANCOS="sfe_dev e performance_sandbox (performance-mysql), people_sandbox (atle-postgres), atle_go_simulador e atle_clinic_ensaio (atle-mariadb)"
+NAO_VOLTAM_SISTEMAS="people-sandbox performance-sandbox performance-dev people-novo-previa"
+
+# ═══════════════════════════════ peças pequenas ═══════════════════════════════════════════════════════════════════════
+verde()    { printf '  ✅ %s\n' "$*"; }
+vermelho() { printf '  🔴 %s\n' "$*"; }
+amarelo()  { printf '  🟡 %s\n' "$*"; }
+info()     { printf '     %s\n' "$*"; }
+titulo()   { printf '\n━━━━━━━━ %s ━━━━━━━━\n' "$*"; }
+morrer()   { vermelho "$*"; echo; echo "  Nada se perdeu. Faça o que a linha vermelha diz e rode de novo o mesmo comando: ele continua de onde parou."; exit 1; }
+feito()    { [ -f "$ESTADO/feito/$1" ]; }
+marcar()   { mkdir -p "$ESTADO/feito"; date -Is > "$ESTADO/feito/$1"; }
+desmarcar(){ rm -f "$ESTADO/feito/$1"; }
+R()        { printf '%s%s' "$VT_RAIZ" "$1"; }          # caminho dentro da raiz (a máquina, ou a pasta de ensaio)
+mb()       { awk -v b="${1:-0}" 'BEGIN { if (b >= 1e9) printf "%.1f GB", b/1e9; else if (b >= 1e6) printf "%.0f MB", b/1e6; else printf "%.0f KB", b/1e3 }'; }
+dur()      { local s=${1:-0}; printf '%dh%02dmin%02ds' $((s/3600)) $(((s%3600)/60)) $((s%60)); }
+
+etapa_ini() { ETAPA=$1; T_ETAPA=$(date +%s); titulo "Etapa $1 — $2"; }
+etapa_fim() { printf '%s\t%s\t%s\t%s\n' "$RODADA" "$ETAPA" "$(( $(date +%s) - T_ETAPA ))" "${1:-ok}" >> "$ESTADO/tempos.tsv"; }
+
+# lê uma variável de um arquivo .env sem executá-lo (aspas simples ou duplas em volta saem)
+env_valor() { # arquivo variável
+  [ -f "$1" ] || return 1
+  awk -v v="$2" 'index($0, v"=")==1 { sub(/^[^=]*=/, ""); sub(/\r$/, ""); if ($0 ~ /^".*"$/ || $0 ~ /^'\''.*'\''$/) $0=substr($0,2,length($0)-2); print; exit }' "$1"
+}
+senha_de() { # env:<arquivo>:<variável> | arq:<arquivo>   (os caminhos passam pela raiz)
+  local s=$1 a v
+  case "$s" in
+    env:*) a=${s#env:}; v=${a##*:}; a=${a%:*}; env_valor "$(R "$a")" "$v" ;;
+    arq:*) [ -f "$(R "${s#arq:}")" ] && tr -d '\r\n' < "$(R "${s#arq:}")" ;;
+    *) return 1 ;;
+  esac
+}
+sql_texto() { printf '%s' "$1" | sed "s/\\\\/\\\\\\\\/g; s/'/''/g"; }   # para dentro de '…' no SQL
+
+# ── catálogo ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+cat_linhas() { grep -vE '^[[:space:]]*(#|@|$)' "$CATALOGO" | awk -F'|' 'NF>=12'; }
+cat_campo()  { cat_linhas | awk -F'|' -v k="$1" -v c="$2" '$1==k {print $c; exit}'; }
+cat_sistema(){ grep -E "^@sistema\|$1\|" "${2:-$CATALOGO}" | head -1 | cut -d'|' -f3; }
+ordem_das_chaves() { # a ordem da volta: a preferida, depois o resto do catálogo
+  local todas k; todas=$(cat_linhas | cut -d'|' -f1)
+  for k in $ORDEM_PREFERIDA; do echo "$todas" | grep -qx "$k" && echo "$k"; done
+  for k in $todas; do case " $ORDEM_PREFERIDA " in *" $k "*) ;; *) echo "$k" ;; esac; done
+}
+
+# ── inventário (docker-inspect.json do pacote «servidor») ────────────────────────────────────────────────────────────
+INV_PY='
+import json, sys, ipaddress
+d = json.load(open(sys.argv[1], encoding="utf-8")); cmd = sys.argv[2]
+lab = lambda c: (c.get("Config") or {}).get("Labels") or {}
+nome = lambda c: c["Name"].lstrip("/")
+if cmd == "projeto":          # <contêiner> → projeto, arquivos do compose, pasta, arquivos de ambiente, serviço
+    for c in d:
+        if nome(c) == sys.argv[3]:
+            L = lab(c); p = L.get("com.docker.compose.project")
+            if p:
+                print("\t".join([p, L.get("com.docker.compose.project.config_files", ""),
+                                 L.get("com.docker.compose.project.working_dir", ""),
+                                 L.get("com.docker.compose.project.environment_file") or "-",
+                                 L.get("com.docker.compose.service", "")]))
+            break
+elif cmd == "conteineres":    # <projeto> → contêiner, serviço, rodando?
+    for c in d:
+        L = lab(c)
+        if L.get("com.docker.compose.project") == sys.argv[3]:
+            print("%s\t%s\t%s" % (nome(c), L.get("com.docker.compose.service", ""), "sim" if (c.get("State") or {}).get("Running") else "nao"))
+elif cmd == "projetos":       # todos os projetos compose
+    vistos = {}
+    for c in d:
+        L = lab(c); p = L.get("com.docker.compose.project")
+        if p: vistos.setdefault(p, L.get("com.docker.compose.project.config_files", ""))
+    for p, f in sorted(vistos.items()): print(p + "\t" + f)
+elif cmd == "rede":           # <rede> → faixa e porta (gateway)
+    for c in d:
+        n = ((c.get("NetworkSettings") or {}).get("Networks") or {}).get(sys.argv[3])
+        if n and n.get("Gateway") and n.get("IPPrefixLen"):
+            r = ipaddress.ip_network("%s/%s" % (n["Gateway"], n["IPPrefixLen"]), strict=False)
+            print("%s\t%s" % (r, n["Gateway"])); break
+'
+inv() { python3 -I -c "$INV_PY" "$(R "$INV")/docker-inspect.json" "$@"; }
+# o projeto compose de uma chave: o do primeiro escritor que existe no inventário; senão, o do servidor do banco
+projeto_de() { # chave → «projeto\tcompose\tpasta\tambiente\tserviço»
+  local c l
+  for c in $(cat_campo "$1" 7 | tr ',' ' ') $(cat_campo "$1" 3); do
+    [ "$c" = "-" ] && continue
+    l=$(inv projeto "$c") && [ -n "$l" ] && { echo "$l"; return 0; }
+  done
+  return 1
+}
+
+# ── o plano (a partir da lista do Drive) ─────────────────────────────────────────────────────────────────────────────
+# A MESMA escolha do atle-volta (a bateria confere) — o mais novo até a data; no sistema/arquivos, o completo da semana + o diário mais novo
+# depois dele), e mais: a cópia própria do GO e do Condominium (proprio/) e o cofre de chaves. A bateria confere que bate.
+PLANO_PY='
+import re, sys
+lista, ate = sys.argv[1], sys.argv[2]; chaves = sys.argv[3:]
+arqs = []
+for l in open(lista, encoding="utf-8"):
+    l = l.rstrip("\n")
+    if ";" not in l: continue
+    p, s = l.rsplit(";", 1)
+    arqs.append((p, int(s) if s.isdigit() else 0))
+def carimbo(n): return re.sub(r"\.(sql|tar)\.gz\.gpg$", "", n)[-15:]
+for k in chaves:
+    pre = k + "/"; meus = [(p[len(pre):], s) for p, s in arqs if p.startswith(pre)]
+    if k == "cofre":
+        c = [(m.group(1), p, s) for p, s in meus for m in [re.fullmatch(r"chaves-dos-sistemas-(\d{8}-\d{6})\.tar\.gz\.gpg", p)] if m]
+        c = [x for x in c if x[0][:8] <= ate]
+        if c: x = max(c); print("\t".join([k, "cofre", pre + x[1], str(x[2])]))
+        continue
+    b = [(carimbo(p.rsplit("/", 1)[-1]), p, s) for p, s in meus if re.search(r"(/(banco|na_hora)/[^/]+|^mensais/[^/]+/[^/]+)\.sql\.gz\.gpg$", p)]
+    b = [x for x in b if x[0][:8] <= ate]
+    if b: x = max(b); print("\t".join([k, "banco", pre + x[1], str(x[2])]))
+    for t in ("sistema", "arquivos"):
+        l = [(carimbo(p.rsplit("/", 1)[-1]), p, s) for p, s in meus if re.search(r"/%s/[^/]+\.tar\.gz\.gpg$" % t, p)]
+        l = [x for x in l if x[0][:8] <= ate]
+        comp = [x for x in l if "-completo-" in x[1]]
+        if not comp: continue
+        c = max(comp); print("\t".join([k, t, pre + c[1], str(c[2])]))
+        dias = [x for x in l if "-dia-" in x[1] and x[0] > c[0]]
+        if dias: d = max(dias); print("\t".join([k, t, pre + d[1], str(d[2])]))
+    pr = []
+    for p, s in meus:
+        m = re.search(r"/proprio/(?:arquivos_(\d{8})_(\d{6})\.tar\.gz\.enc|fotos-(\d{8})-(\d{6})\.tar\.gz)\.gpg$", p)
+        if m:
+            st = (m.group(1) or m.group(3)) + "-" + (m.group(2) or m.group(4))
+            if st[:8] <= ate: pr.append((st, p, s))
+    if pr: x = max(pr); print("\t".join([k, "proprio", pre + x[1], str(x[2])]))
+'
+lista_do_drive() { # → $ESTADO/drive-lista.txt (caminho;bytes), uma vez por rodada
+  local f="$ESTADO/drive-lista.txt"
+  if [ ! -s "$f" ] || [ "$(cat "$ESTADO/drive-lista.rodada" 2>/dev/null)" != "$RODADA" ]; then
+    rclone lsf -R --files-only --format ps --separator ';' "$REMOTO" > "$f.tmp" 2> "$ESTADO/rclone.err" || return 1
+    mv -f "$f.tmp" "$f"; echo "$RODADA" > "$ESTADO/drive-lista.rodada"
+  fi
+  echo "$f"
+}
+plano() { # [chaves…] → chave \t tipo \t caminho \t bytes
+  local f; f=$(lista_do_drive) || return 1
+  python3 -I -c "$PLANO_PY" "$f" "$DATA_ATE" "$@"
+}
+
+# ── baixar, abrir, conferir ──────────────────────────────────────────────────────────────────────────────────────────
+# 🔴 01/12/2026: o .sha256 do banco MENSAL cita o nome do arquivo DIÁRIO (o mensal é uma cópia renomeada). O
+#    «sha256sum -c» procura o arquivo pelo nome e falha — o atle-volta reprova todo banco no dia 1 de cada mês e
+#    depois de 14 dias, quando só sobra o mensal. Aqui a conferência é pelo VALOR do sha256 (o nome não importa).
+baixar() { # chave tipo(banco|arquivos|sistema) → imprime os arquivos abertos (um por linha), na ordem de voltar
+  local base="$ESTADO/baixados/$1/$2" rel a; local -a rels
+  mapfile -t rels < <(plano "$1" | awk -F'\t' -v t="$2" '$2==t {print $3}')
+  [ "${#rels[@]}" -ge 1 ] || { echo "o Drive não tem backup do tipo $2 de $1 até $DATA_ATE" >&2; return 1; }
+  rm -rf "$base"
+  for rel in "${rels[@]}"; do a=$(baixar_um "$rel" "$base") || return 1; echo "$a"; done
+}
+baixar_um() { # caminho no remoto (relativo) pasta → imprime o arquivo aberto (sem .gpg), conferido no sha256 se houver
+  local rel=$1 dir=$2 n esp tem
+  n=$(basename "$rel" .gpg); mkdir -p "$dir"; chmod 700 "$dir"
+  rclone copy "$REMOTO/$(dirname "$rel")/" "$dir/" --include "$n*" 2> "$dir/rclone.err" || { echo "não baixou: $(head -c 200 "$dir/rclone.err")" >&2; return 1; }
+  [ -f "$dir/$n.gpg" ] || { echo "o Drive não entregou $n.gpg" >&2; return 1; }
+  gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$SENHA" -o "$dir/$n" -d "$dir/$n.gpg" 2> "$dir/gpg.err" \
+    || { rm -f "$dir/$n"; echo "a senha não abriu $n" >&2; return 2; }
+  if [ -f "$dir/$n.sha256" ]; then
+    esp=$(awk '{print $1; exit}' "$dir/$n.sha256"); tem=$(sha256sum "$dir/$n" | cut -d' ' -f1)
+    [ "$esp" = "$tem" ] || { echo "o sha256 de $n não bate: chegou estragado (rode de novo)" >&2; return 3; }
+  fi
+  rm -f "$dir/$n.gpg" "$dir/rclone.err" "$dir/gpg.err"; echo "$dir/$n"
+}
+abrir_tars() { # pasta tar… (o completo e depois o diário: o diário também apaga o que foi apagado)
+  local d=$1 t; shift
+  rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
+  for t in "$@"; do tar -xzf "$t" -C "$d" --listed-incremental=/dev/null 2>> "$ESTADO/tar.err" || return 1; done
+}
+
+# ── pôr no lugar ─────────────────────────────────────────────────────────────────────────────────────────────────────
+# Item a item do @sistema (dir:/arq:), nunca a árvore toda: assim /opt, /etc e /var guardam as permissões da máquina.
+# Sem --delete: numa máquina nova o resultado é o pacote; numa segunda rodada nada some.
+colocar_itens() { # pasta-aberta spec [desvios…]   desvio = «prefixo=destino» (ex.: /etc/netplan=/root/volta-netplan-antigo)
+  local aberta=$1 spec=$2 it p f dst des; shift 2
+  local -a itens; IFS=',' read -r -a itens <<< "$spec"
+  for it in "${itens[@]}"; do
+    case "$it" in
+      dir:*) p=${it#dir:}
+             [ -d "$aberta$p" ] || continue
+             dst=$p; for des in "$@"; do [ "${p#"${des%%=*}"}" != "$p" ] && dst="${des#*=}${p#"${des%%=*}"}"; done
+             ( umask 022; mkdir -p "$(dirname "$(R "$dst")")" ) && rsync -a "$aberta$p/" "$(R "$dst")/" || return 1 ;;
+      arq:*) for f in "$aberta"${it#arq:}; do
+               [ -e "$f" ] || continue
+               p=${f#"$aberta"}; dst=$p
+               for des in "$@"; do [ "${p#"${des%%=*}"}" != "$p" ] && dst="${des#*=}${p#"${des%%=*}"}"; done
+               ( umask 022; mkdir -p "$(dirname "$(R "$dst")")" ) && cp -a "$f" "$(R "$dst")" || return 1
+             done ;;
+    esac
+  done
+}
+# o pacote «sistema» deixa de fora node_modules, vendor, cache, venv, logs e *.log: o que o git guarda volta do .git
+repor_excluidos() { # pasta
+  local d=$1 g top n=0
+  [ -d "$d" ] || return 0
+  { git -C "$d" rev-parse --show-toplevel 2>/dev/null; find "$d" -maxdepth 3 -name .git -type d -printf '%h\n' 2>/dev/null; } | sort -u | while read -r top; do
+    [ -n "$top" ] || continue
+    git -C "$top" -c safe.directory='*' ls-files --deleted -z -- "$d" 2>/dev/null \
+      | grep -zE '(^|/)(node_modules|vendor|\.cache|__pycache__|\.venv|venv|logs)/|\.log$' \
+      | xargs -0 -r git -C "$top" -c safe.directory='*' checkout -- 2>/dev/null
+  done
+  return 0
+}
+repor_envs_do_cofre() { # os .env que o pacote não trouxe vêm do cofre (nunca por cima de um que veio)
+  local c="$ESTADO/raiz/cofre/chaves" f dst n=0
+  [ -d "$c" ] || return 0
+  while IFS= read -r f; do
+    dst=${f#"$c"}; [ -e "$(R "$dst")" ] && continue
+    [ -d "$(R "$(dirname "$dst")")" ] || continue          # só onde o sistema já está
+    cp -p "$f" "$(R "$dst")" && chmod 600 "$(R "$dst")" && n=$((n+1))
+  done < <(find "$c/opt" -type f -name '*.env' -o -type f -name '.env' 2>/dev/null)
+  [ "$n" -gt 0 ] && info "$n arquivo(s) .env vieram do cofre (o pacote não os tinha)"
+  return 0
+}
+
+# ── docker compose de um projeto, como estava na produção ────────────────────────────────────────────────────────────
+DC_P=""; DC_DIR=""; DC_ARGS=()
+dc_de() { # chave → prepara DC_P/DC_DIR/DC_ARGS
+  local l arqs envs f
+  l=$(projeto_de "$1") || return 1
+  IFS=$'\t' read -r DC_P arqs DC_DIR envs _ <<< "$l"
+  DC_ARGS=(-p "$DC_P" --project-directory "$DC_DIR")
+  for f in ${arqs//,/ }; do DC_ARGS+=(-f "$f"); done
+  [ "$envs" != "-" ] && for f in ${envs//,/ }; do [ -f "$f" ] && DC_ARGS+=(--env-file "$f"); done
+  return 0
+}
+dc() { docker compose "${DC_ARGS[@]}" "$@"; }
+esperar_saudavel() { # contêiner [segundos]
+  local c=$1 lim=${2:-300} t0 s h
+  t0=$(date +%s)
+  while [ $(( $(date +%s) - t0 )) -lt "$lim" ]; do
+    s=$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)
+    h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}sem{{end}}' "$c" 2>/dev/null)
+    if [ "$s" = running ] && { [ "$h" = healthy ] || [ "$h" = sem ]; }; then
+      [ "$h" = sem ] && { sleep 15; [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] || return 1; }
+      return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+# ═══════════════════════════════ bancos ═══════════════════════════════════════════════════════════════════════════════
+mysql_root() { docker exec "$1" sh -c 'printf %s "${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}"'; }   # uma OU outra (as duas juntas dobravam a senha)
+my() { # contêiner [args…]  (stdin = SQL; a senha vai pelo ambiente, nunca pela linha de comando)
+  local c=$1; shift
+  MYSQL_PWD=$(mysql_root "$c") docker exec -i -e MYSQL_PWD "$c" mysql -uroot --default-character-set=utf8mb4 "$@"
+}
+contar_mysql() { # contêiner banco → «tabela|linhas»
+  printf "SET SESSION group_concat_max_len = 67108864;
+    SELECT GROUP_CONCAT(CONCAT('SELECT ''', REPLACE(table_name,'''',''''''), ''', COUNT(*) FROM \`', table_schema, '\`.\`', table_name, '\`') SEPARATOR ' UNION ALL ') INTO @s
+      FROM information_schema.tables WHERE table_schema='%s' AND table_type='BASE TABLE';
+    PREPARE st FROM @s; EXECUTE st; DEALLOCATE PREPARE st;\n" "$2" | my "$1" -N -B | tr '\t' '|'
+}
+pg_super() { docker exec "$1" sh -c 'printf %s "$POSTGRES_USER"'; }
+pg() { # contêiner banco [args…]
+  local c=$1 b=$2; shift 2
+  docker exec -i "$c" psql -X -q -v ON_ERROR_STOP=1 -U "$(pg_super "$c")" -d "$b" "$@"
+}
+contar_pg() { # contêiner banco → «esquema.tabela|linhas»
+  pg "$1" "$2" -tA -F'|' -c "SELECT schemaname||'.'||tablename,
+      (xpath('/row/n/text()', query_to_xml(format('SELECT count(*) AS n FROM %I.%I', schemaname, tablename), false, true, '')))[1]::text
+      FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') AND schemaname NOT LIKE 'pg_toast%' ORDER BY 1"
+}
+conferir_contagens() { # .contagens restaurado → 0 se toda tabela está entre «antes» e «depois» do dump
+  python3 -I - "$1" "$2" <<'PY'
+import sys
+esp = [e for e in (l.rstrip("\n").split("|") for l in open(sys.argv[1], encoding="utf-8") if l.strip()) if len(e) > 1 and e[1].isdigit()]
+tem = dict(l.rstrip("\n").split("|", 1) for l in open(sys.argv[2], encoding="utf-8") if "|" in l)
+ruins = []
+for e in esp:
+    t, a = e[0], int(e[1]); d = int(e[2]) if len(e) > 2 and e[2].isdigit() else a
+    b = tem.get(t)
+    if b is None or not b.strip().isdigit() or not (min(a, d) <= int(b) <= max(a, d)): ruins.append("%s: backup %s..%s, voltou %s" % (t, a, d, b if b is not None else "faltou"))
+print("%d tabelas conferidas, %d diferentes%s" % (len(esp), len(ruins), (" — " + "; ".join(ruins[:3])) if ruins else ""))
+sys.exit(1 if ruins else 0)
+PY
+}
+pg_senha_do_papel() { # papel → senha (vazio se não achar): infra/postgres/apps/*.conf, depois as URLs e PG_* dos .env
+  local p=$1 f s
+  for f in "$(R /opt/atle/infra/postgres/apps)"/*.conf; do
+    [ -f "$f" ] || continue
+    [ "$(env_valor "$f" PG_USER)" = "$p" ] && { env_valor "$f" PG_PASSWORD; return 0; }
+  done
+  for f in "$(R /opt/atle/apps)"/*/.env "$(R /opt/atle/prod)"/*/.env; do
+    [ -f "$f" ] || continue
+    s=$(grep -oE "postgres(ql)?(\+[a-z0-9]+)?://${p}:[^@]+@" "$f" 2>/dev/null | head -1 | sed -E "s#^[^/]*//${p}:##; s#@\$##")
+    [ -n "$s" ] && { python3 -I -c 'import sys,urllib.parse; print(urllib.parse.unquote(sys.argv[1]), end="")' "$s"; return 0; }
+    [ "$(env_valor "$f" PG_USER)" = "$p" ] && { env_valor "$f" PG_PASSWORD; return 0; }
+  done
+  return 1
+}
+pg_garantir_papel() { # contêiner papel → cria se faltar (com a senha do .env; sem senha = NOLOGIN e aviso)
+  local c=$1 p=$2 s
+  [ "$(pg "$c" postgres -tAc "SELECT 1 FROM pg_roles WHERE rolname='$p'")" = 1 ] && return 0
+  if s=$(pg_senha_do_papel "$p") && [ -n "$s" ]; then
+    printf "CREATE ROLE \"%s\" LOGIN PASSWORD '%s';\n" "$p" "$(sql_texto "$s")" | pg "$c" postgres >/dev/null || return 1
+    info "papel $p criado (senha do .env)"
+  else
+    printf 'CREATE ROLE "%s" NOLOGIN;\n' "$p" | pg "$c" postgres >/dev/null || return 1
+    amarelo "papel $p criado SEM senha (NOLOGIN): o backup não guarda senha de papel e não achei a dele num .env"
+  fi
+}
+voltar_banco_pg() { # chave contêiner banco dump → 0 ok
+  local k=$1 c=$2 b=$3 f=$4 dono acl ext n r
+  dono=$(cut -d'|' -f2 "$f.privilegios" 2>/dev/null | head -1); acl=$(cut -d'|' -f3- "$f.privilegios" 2>/dev/null | head -1)
+  [ -n "$dono" ] || dono=$(pg_super "$c")
+  pg_contas_do_cofre "$c" "$(cat_campo "$k" 3)" || amarelo "o cofre não trouxe os papéis do Postgres: uso a reserva (senhas dos .conf e .env)"
+  pg_garantir_papel "$c" "$dono" || return 1
+  # os papéis que o dump cita em GRANT (ex.: bi_tenant_* do People) têm de existir antes
+  for r in $( { zcat "$f" | grep -E '^(GRANT|REVOKE) .* (TO|FROM) ' | sed -E 's/ (WITH GRANT OPTION|GRANTED BY .*);$/;/; s/.* (TO|FROM) (.*);$/\2/' | tr ',' '\n';
+                zcat "$f" | grep -oE '^ALTER DEFAULT PRIVILEGES FOR ROLE [a-z0-9_"]+' | awk '{print $6}'; } | tr -d ' "' | sort -u); do
+    case "$r" in PUBLIC|public|"$dono"|"") continue ;; esac
+    pg_garantir_papel "$c" "$r" || return 1
+  done
+  if [ "$(pg "$c" postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$b'")" = 1 ]; then
+    n=$(pg "$c" "$b" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")
+    if [ "${n:-0}" -gt 0 ]; then
+      feito "g.$k.banco.comecou" || { vermelho "o banco $b já tem $n tabelas e não fui eu que comecei: não mexo"; return 1; }
+      info "o banco $b ficou pela metade numa rodada anterior desta volta: começo de novo"
+      pg "$c" postgres -c "DROP DATABASE \"$b\" WITH (FORCE)" >/dev/null || return 1
+    fi
+  fi
+  pg "$c" postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$b'" | grep -qx 1 \
+    || pg "$c" postgres -c "CREATE DATABASE \"$b\" OWNER \"$dono\" ENCODING 'UTF8'" >/dev/null || return 1
+  pg "$c" postgres -c "ALTER DATABASE \"$b\" OWNER TO \"$dono\"" >/dev/null || return 1
+  marcar "g.$k.banco.comecou"
+  # extensões: como superusuário, antes (o dono do banco não cria as que não são «trusted»)
+  for ext in $(zcat "$f" | grep -oE '^CREATE EXTENSION IF NOT EXISTS [a-z0-9_"-]+' | awk '{print $6}' | tr -d '"' | sort -u); do
+    pg "$c" "$b" -c "CREATE EXTENSION IF NOT EXISTS \"$ext\" WITH SCHEMA public" >/dev/null 2>&1 || amarelo "extensão $ext não criou antes (o dump tenta de novo)"
+  done
+  # o dump é «sem dono» (--no-owner): carregado COMO o dono, tudo nasce dele, como na produção
+  { printf 'SET ROLE "%s";\n' "$dono"; zcat "$f" | sed -e '/^COMMENT ON EXTENSION /d'; } \
+    | "${PESADO[@]}" docker exec -i "$c" psql -X -q -v ON_ERROR_STOP=1 -U "$(pg_super "$c")" -d "$b" > "$ESTADO/carga.saida" 2>&1 \
+    || { vermelho "a carga do banco $b parou: $(grep -m2 -E 'ERROR|FATAL' "$ESTADO/carga.saida" | tr '\n' ' ' | cut -c1-300)"; return 1; }
+  # quem pode conectar, como estava (o .privilegios guarda o datacl)
+  if [ -n "$acl" ]; then
+    python3 -I - "$acl" "$b" <<'PY2' | pg "$c" postgres >/dev/null || amarelo "não consegui repor quem pode conectar no banco $b ($acl)"
+import sys
+acl, b = sys.argv[1].strip("{}"), sys.argv[2]
+pub = None
+for e in [x for x in acl.split(",") if x]:
+    quem, resto = e.split("=", 1); pr = resto.split("/", 1)[0]
+    if quem == "": pub = pr
+    elif quem and not quem.startswith('"'):
+        if "c" in pr: print('GRANT CONNECT ON DATABASE "%s" TO "%s";' % (b, quem))
+        if "T" in pr: print('GRANT TEMPORARY ON DATABASE "%s" TO "%s";' % (b, quem))
+if pub is None: print('REVOKE ALL ON DATABASE "%s" FROM PUBLIC;' % b)
+else:
+    if "c" not in pub: print('REVOKE CONNECT ON DATABASE "%s" FROM PUBLIC;' % b)
+    if "T" not in pub: print('REVOKE TEMPORARY ON DATABASE "%s" FROM PUBLIC;' % b)
+PY2
+  fi
+  contar_pg "$c" "$b" > "$ESTADO/contagens.voltou" || return 1
+}
+voltar_banco_mysql() { # chave contêiner banco dump → 0 ok
+  local k=$1 c=$2 b=$3 f=$4 n
+  n=$(printf "SELECT count(*) FROM information_schema.tables WHERE table_schema='%s'\n" "$b" | my "$c" -N -B) || { vermelho "não consegui falar com o $c"; return 1; }
+  if [ "${n:-0}" -gt 0 ]; then
+    feito "g.$k.banco.comecou" || { vermelho "o banco $b já tem $n tabelas e não fui eu que comecei: não mexo"; return 1; }
+    info "o banco $b ficou pela metade numa rodada anterior desta volta: começo de novo"
+    printf 'DROP DATABASE `%s`;\n' "$b" | my "$c" || return 1
+  fi
+  printf 'CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n' "$b" | my "$c" || return 1
+  marcar "g.$k.banco.comecou"
+  ( export MYSQL_PWD; MYSQL_PWD=$(mysql_root "$c")
+    zcat "$f" | "${PESADO[@]}" docker exec -i -e MYSQL_PWD "$c" mysql -uroot --default-character-set=utf8mb4 "$b" ) > "$ESTADO/carga.saida" 2>&1 \
+    || { vermelho "a carga do banco $b parou: $(grep -m2 ERROR "$ESTADO/carga.saida" | cut -c1-300)"; return 1; }
+  contar_mysql "$c" "$b" > "$ESTADO/contagens.voltou" || return 1
+}
+contas_do_cofre() { # servidor (o nome do catálogo) → o arquivo de contas que veio no cofre (vazio se não veio)
+  local f="$ESTADO/raiz/cofre/chaves/contas-dos-bancos/$1.sql"; [ -s "$f" ] && echo "$f"
+}
+pg_contas_do_cofre() { # contêiner servidor-do-catálogo → os papéis exatos (pg_dumpall --roles-only), uma vez por servidor
+  local c=$1 f n
+  feito "contas-pg.$2" && return 0
+  f=$(contas_do_cofre "$2") || return 1
+  pg "$c" postgres -v ON_ERROR_STOP=0 < "$f" > "$ESTADO/contas-pg.saida" 2>&1
+  n=$(grep -c '^CREATE ROLE' "$f"); marcar "contas-pg.$2"
+  info "papéis do Postgres vindos do cofre: $n (com o hash das senhas; os que já existiam só tiveram os atributos acertados)"
+}
+contas_mysql() { # chave contêiner banco → cria as contas do sistema e dá os privilégios (depois do banco voltar)
+  local k=$1 c=$2 b=$3 linha ck srv u fonte bancos priv s arq x h fc
+  # 1. o caminho principal: as contas exatas do cofre (o arquivo inteiro, de novo a cada sistema daquele servidor:
+  #    o GRANT de tabela só pega depois de a tabela existir; o que ainda não existe dá erro e pega na vez dele)
+  if fc=$(contas_do_cofre "$(cat_campo "$k" 3)"); then
+    my "$c" --force < "$fc" > "$ESTADO/contas.saida" 2>&1
+    printf 'FLUSH PRIVILEGES;\n' | my "$c"
+    info "contas de $(cat_campo "$k" 3) vindas do cofre ($(grep -c '^CREATE USER' "$fc") usuários, com o hash das senhas e os GRANTs)"
+    # só cai na reserva quem não veio no cofre
+    local faltam=""
+    while IFS='|' read -r ck srv u fonte bancos priv; do
+      [ -n "$ck" ] || continue; case "$k" in $ck) ;; *) continue ;; esac
+      [ "$(printf "SELECT COUNT(*) FROM mysql.user WHERE user='%s'\n" "${u%@*}" | my "$c" -N -B)" -ge 1 ] || faltam="$faltam ${u%@*}"
+    done <<< "$CONTAS_MYSQL"
+    [ -z "$faltam" ] && return 0
+    amarelo "o cofre não tinha:$faltam — vão pela reserva (a tabela CONTAS_MYSQL)"
+  else
+    amarelo "o cofre não trouxe as contas de $(cat_campo "$k" 3): uso a reserva (as senhas dos .env, os privilegios.sql)"
+  fi
+  while IFS='|' read -r ck srv u fonte bancos priv; do
+    [ -n "$ck" ] || continue
+    case "$k" in $ck) ;; *) continue ;; esac
+    [ "$srv" = "$c" ] || [ -n "${ATLE_VT_SERVIDOR_TROCADO:-}" ] || continue
+    h=%; case "$u" in *@*) h=${u#*@}; u=${u%@*} ;; esac
+    s=$(senha_de "$fonte") || s=""
+    [ -n "$s" ] || { amarelo "não achei a senha do usuário $u ($fonte): crie à mão"; continue; }
+    printf "CREATE USER IF NOT EXISTS '%s'@'%s' IDENTIFIED BY '%s';\n" "$u" "$h" "$(sql_texto "$s")" | my "$c" || { vermelho "não criei o usuário $u"; return 1; }
+    [ "$bancos" = "=" ] && bancos=$b
+    if [ "$priv" != arquivo ]; then
+      for x in ${bancos//,/ }; do printf "GRANT %s ON \`%s\`.* TO '%s'@'%s';\n" "$priv" "$x" "$u" "$h" | my "$c" || return 1; done
+    fi
+  done <<< "$CONTAS_MYSQL"
+  for x in $PRIVILEGIOS_SQL; do
+    [ "${x%%:*}" = "$k" ] || continue
+    arq=$(R "${x#*:}")
+    if [ -f "$arq" ]; then
+      my "$c" --force < "$arq" > "$ESTADO/privilegios.saida" 2>&1
+      n=$(grep -c '^ERROR' "$ESTADO/privilegios.saida")
+      [ "$n" -gt 0 ] && amarelo "privilegios.sql do $k: $n linha(s) com erro (ex.: $(grep -m1 '^ERROR' "$ESTADO/privilegios.saida" | cut -c1-160))"
+      info "privilégios tabela por tabela: ${x#*:}"
+    else
+      amarelo "faltou ${x#*:}: as contas do $k ficaram sem privilégio — rode o arquivo à mão"
+    fi
+  done
+  printf 'FLUSH PRIVILEGES;\n' | my "$c"
+}
+
+# ═══════════════════════════════ saúde (as mesmas checagens do atualizar.sh) ═════════════════════════════════════════
+saude_http_py() { docker exec "$1" python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('$2', timeout=5).status==200 else 1)" >/dev/null 2>&1; }
+saude_curl()    { case "$(docker exec "$1" curl -s -o /dev/null -w '%{http_code}' "$2" 2>/dev/null)" in 200|302) return 0 ;; esac; return 1; }
+saude_de() { # chave → 0 quando responde (tenta por até ~3 min)
+  local i
+  for i in $(seq 1 36); do
+    case "$1" in
+      people)       saude_http_py people-backend http://localhost:8000/api/health && return 0 ;;
+      performance)  saude_curl performance-backend 'http://localhost/?route=auth/login' && return 0 ;;
+      condominium)  saude_curl condominium-backend http://localhost/ && return 0 ;;
+      clinic)       saude_curl clinic-backend http://localhost/ && return 0 ;;
+      go)           saude_curl atle-go-backend http://localhost/ && return 0 ;;
+      admin)        saude_http_py admin-backend http://127.0.0.1/saude && return 0 ;;
+      communicator) saude_http_py communicator-backend http://127.0.0.1:8000/saude && return 0 ;;
+      avalia)       docker exec avalia-backend python -c "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(s.connect_ex(('127.0.0.1', 8000)))" >/dev/null 2>&1 && return 0 ;;
+      *)            return 0 ;;                         # os outros: vale a saúde do Docker (esperar_saudavel)
+    esac
+    sleep 5
+  done
+  return 1
+}
+
+# ═══════════════════════════════ o quadro (por sistema) ═══════════════════════════════════════════════════════════════
+# $ESTADO/quadro/<chave>.tsv: «item \t cor \t texto», item = banco | saude | arquivos | caddy | dns; cor = verde |
+# vermelho | amarelo | cinza (não se aplica). O quadro da tela e o .html saem daqui.
+QUADRO_ITENS="banco saude arquivos caddy dns"
+quadro() { # chave item cor texto
+  mkdir -p "$ESTADO/quadro"; local f="$ESTADO/quadro/$1.tsv"
+  { [ -f "$f" ] && awk -F'\t' -v i="$2" '$1!=i' "$f"; printf '%s\t%s\t%s\n' "$2" "$3" "$4"; } > "$f.tmp"; mv -f "$f.tmp" "$f"
+}
+quadro_de() { awk -F'\t' -v i="$2" '$1==i {print $2 "\t" $3}' "$ESTADO/quadro/$1.tsv" 2>/dev/null; }
+# os arquivos voltaram iguais? sha256 de cada arquivo da foto contra o que ficou no lugar
+conferir_copia() { # pasta-da-foto pasta-no-lugar
+  python3 -I - "$1" "$2" <<'PY'
+import hashlib, os, sys
+a, b = sys.argv[1], sys.argv[2]; n = ok = 0; ruins = []
+def h(p):
+    x = hashlib.sha256()
+    with open(p, "rb") as f:
+        for bl in iter(lambda: f.read(1 << 20), b""): x.update(bl)
+    return x.hexdigest()
+for r, _, fs in os.walk(a):
+    for f in fs:
+        pa = os.path.join(r, f)
+        if os.path.islink(pa) or not os.path.isfile(pa): continue
+        n += 1; pb = os.path.join(b, os.path.relpath(pa, a))
+        if os.path.isfile(pb) and h(pa) == h(pb): ok += 1
+        elif len(ruins) < 3: ruins.append(os.path.relpath(pa, a))
+if n == 0:   # nada para conferir não é «tudo igual»: amarelo (saída 2), nunca verde
+    print("nada para conferir (a pasta da foto está vazia)"); sys.exit(2)
+print("%d de %d arquivos iguais à foto (sha256)%s" % (ok, n, (" — diferentes: " + ", ".join(ruins)) if ok < n else ""))
+sys.exit(0 if ok == n else 1)
+PY
+}
+dominios_de() { # chave → os domínios dos .caddy do pacote «sistema» dela (um por linha)
+  local it f
+  for it in $(cat_sistema "$1" | tr ',' ' '); do
+    case "$it" in arq:*.caddy) f=$(R "${it#arq:}");; *) continue ;; esac
+    [ -f "$f" ] && sed -nE 's/^([a-z0-9.-]+\.[a-z]{2,}([ ,]+[a-z0-9.-]+\.[a-z]{2,})*)[[:space:]]*\{.*/\1/p' "$f"
+  done | tr ', ' '\n\n' | grep -E '^[a-z0-9.-]+\.[a-z]{2,}$' | sort -u
+}
+# o Caddy desta VPS serve o domínio? HTTPS pelo nome certo (SNI), apontado para cá, aceitando o certificado que houver
+caddy_confere() { # domínio [ip] [porta] → imprime «cor \t texto»
+  local d=$1 ip=${2:-127.0.0.1} porta=${3:-${ATLE_VT_PORTA_CADDY:-443}} url code t
+  url="https://$d/"; [ "$porta" != 443 ] && url="https://$d:$porta/"
+  code=$(curl -sk -o "$ESTADO/pagina.html" -w '%{http_code}' --max-time 20 --resolve "$d:$porta:$ip" "$url" 2>/dev/null)
+  t=$(grep -oiE '<title>[^<]{1,70}' "$ESTADO/pagina.html" 2>/dev/null | head -1 | sed 's/<[^>]*>//')
+  [ -n "$t" ] || t=$(head -c 400 "$ESTADO/pagina.html" 2>/dev/null | tr -d '\r\n' | sed 's/<[^>]*>//g' | cut -c1-60)
+  case "$code" in
+    000|"") if [ "$TESTE" = 0 ] && [ -z "$(docker exec atle-caddy sh -c "ls /data/caddy/certificates/*/$d 2>/dev/null")" ]; then
+              printf 'amarelo\tsem certificado ainda: o Caddy pede à Let'"'"'s Encrypt quando o DNS apontar para cá\n'
+            else printf 'vermelho\tnão respondeu em HTTPS\n'; fi ;;
+    5??) printf 'vermelho\tHTTP %s — o sistema atrás do Caddy não respondeu (%s)\n' "$code" "$t" ;;
+    *)   printf 'verde\tHTTP %s · «%s»\n' "$code" "${t:-sem título}" ;;
+  esac
+}
+# para onde o domínio aponta HOJE (DNS público, só leitura: DNS sobre HTTPS da Cloudflare; dig de reserva)
+dns_ips() { # domínio → IPs (um por linha)
+  { curl -s --max-time 10 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$1&type=A" 2>/dev/null \
+      | jq -r '.Answer[]? | select(.type==1) | .data' 2>/dev/null; } | grep . || dig +short A "$1" 2>/dev/null | grep -E '^[0-9.]+$'
+}
+eh_cloudflare() { python3 -I -c 'import ipaddress,sys; r=[ipaddress.ip_network(x) for x in "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22".split()]; sys.exit(0 if any(ipaddress.ip_address(sys.argv[1]) in n for n in r) else 1)' "$1"; }
+dns_confere() { # domínio ip-desta-vps → «onde \t por-onde» (onde = nova | antiga | cloudflare | outro | nada)
+  local d=$1 novo=$2 ips tok
+  ips=$(dns_ips "$d" | tr '\n' ' '); ips=${ips% }
+  [ -n "$ips" ] || { printf 'nada\tsem resposta do DNS\n'; return; }
+  if [[ " $ips " == *" $novo "* ]]; then printf 'nova\t%s (direto)\n' "$ips"; return; fi
+  if [ -n "$IP_ANTIGO" ] && [[ " $ips " == *" $IP_ANTIGO "* ]]; then printf 'antiga\t%s (direto)\n' "$ips"; return; fi
+  if eh_cloudflare "${ips%% *}"; then
+    # atrás do proxy a origem não aparece no DNS: na volta real, um pedido marcado pela Cloudflare diz se chega AQUI
+    if [ "$TESTE" = 0 ] && docker ps --format '{{.Names}}' | grep -qx atle-caddy; then
+      tok="atle-volta-prova-$RODADA-$RANDOM"
+      curl -s -o /dev/null --max-time 15 "https://$d/?$tok" 2>/dev/null
+      sleep 1
+      docker exec atle-caddy grep -q "$tok" /data/logs/access.log 2>/dev/null && { printf 'nova\tCloudflare (proxy) → esta VPS\n'; return; }
+      printf 'cloudflare\tCloudflare (proxy %s) → ainda a VPS antiga\n' "${ips%% *}"; return
+    fi
+    printf 'cloudflare\tCloudflare (proxy %s) — a origem não aparece no DNS\n' "${ips%% *}"; return
+  fi
+  printf 'outro\t%s\n' "$ips"
+}
+ip_desta_vps() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") print $(i+1)}'; }
+quadro_caddy_dns() { # chave ip-desta-vps → os itens 4 (Caddy) e 5 (DNS) do quadro
+  local k=$1 novo=$2 d r cor txt cc=verde ct="" dc=verde dt="" onde por pronto
+  local -a doms; mapfile -t doms < <(dominios_de "$k")
+  if [ "${#doms[@]}" = 0 ]; then quadro "$k" caddy cinza "sem domínio próprio"; quadro "$k" dns cinza "sem domínio próprio"; return; fi
+  for d in "${doms[@]}"; do
+    IFS=$'\t' read -r cor txt < <(caddy_confere "$d")
+    ct="$ct$d: $txt; "
+    case "$cor" in vermelho) cc=vermelho ;; amarelo) [ "$cc" = verde ] && cc=amarelo ;; esac
+  done
+  quadro "$k" caddy "$cc" "${ct%; }"
+  pronto=nao; [ "$cc" != vermelho ] && [ "$(quadro_de "$k" saude | cut -f1)" = verde ] && pronto=sim
+  for d in "${doms[@]}"; do
+    IFS=$'\t' read -r onde por < <(dns_confere "$d" "$novo")
+    case "$onde" in
+      nova) dt="$dt$d: apontando para a VPS nova ✅ ($por); " ;;
+      *)    dt="$dt$d: $por; " ; if [ "$pronto" = sim ]; then [ "$dc" = verde ] && dc=amarelo; else dc=vermelho; fi ;;
+    esac
+  done
+  case "$dc" in
+    verde)    quadro "$k" dns verde "${dt%; }" ;;
+    amarelo)  quadro "$k" dns amarelo "${dt%; } · PRONTA PARA TROCAR$([ "$TESTE" = 1 ] && echo ' (no --teste o DNS nunca é mexido)')" ;;
+    vermelho) quadro "$k" dns vermelho "${dt%; } · AINDA NÃO pronta para trocar (falta o Caddy ou a saúde)" ;;
+  esac
+}
+quadro_html() { # → o quadro em .html (página simples para o titular abrir)
+  local out=$1
+  python3 -I - "$ESTADO" "$RODADA" "$TESTE" "$out" "$(ordem_das_chaves | tr '\n' ' ')" <<'PY'
+import html, os, sys, time
+est, rod, teste, out, chaves = sys.argv[1:6]
+nomes = {"banco": "1. banco igual à foto", "saude": "2. de pé + saúde", "arquivos": "3. arquivos", "caddy": "4. Caddy serve o domínio", "dns": "5. DNS / Cloudflare"}
+cores = {"verde": ("#e6f4ea", "#1e7e34", "✅"), "vermelho": ("#fde8e8", "#b42318", "🔴"), "amarelo": ("#fff6e0", "#8a6100", "🟡"), "cinza": ("#f1f3f4", "#5f6368", "⚪")}
+linhas = []
+for k in chaves.split():
+    f = os.path.join(est, "quadro", k + ".tsv"); q = {}
+    if os.path.exists(f):
+        for l in open(f, encoding="utf-8"):
+            p = l.rstrip("\n").split("	", 2)
+            if len(p) == 3: q[p[0]] = (p[1], p[2])
+    cel = []
+    for i in nomes:
+        c, t = q.get(i, ("cinza", "não rodou"))
+        bg, fg, ic = cores.get(c, cores["cinza"])
+        cel.append('<td style="background:%s;color:%s"><b>%s</b> %s</td>' % (bg, fg, ic, html.escape(t)))
+    linhas.append("<tr><th>%s</th>%s</tr>" % (html.escape(k), "".join(cel)))
+tempos = {}
+try:
+    for l in open(os.path.join(est, "tempos.tsv"), encoding="utf-8"):
+        p = l.rstrip("\n").split("	")
+        if len(p) >= 3 and p[0] == rod and p[2].isdigit(): tempos[p[1]] = tempos.get(p[1], 0) + int(p[2])
+except OSError: pass
+fmt = lambda s: "%dh%02dmin%02ds" % (s // 3600, s % 3600 // 60, s % 60)
+tt = "".join("<tr><td>etapa %s</td><td>%s</td></tr>" % (e, fmt(tempos.get(e, 0))) for e in "abcdefghi")
+aviso = '<p class="teste">VPS DE TESTE (--teste): os sistemas não falam com a internet; NÃO aponte o DNS para cá.</p>' if teste == "1" else ""
+pag = """<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Volta da Atle</title><style>body{font-family:system-ui,sans-serif;margin:16px;background:#fff;color:#1f1f1f}
+table{border-collapse:collapse;width:100%%;font-size:14px}td,th{border:1px solid #ddd;padding:6px;vertical-align:top;text-align:left}
+th{background:#fafafa}.teste{background:#b42318;color:#fff;padding:10px;font-weight:600}.rolar{overflow-x:auto}</style>
+<h1>Volta da Atle — o quadro</h1><p>Rodada %s · gerado em %s</p>%s
+<div class="rolar"><table><tr><th>sistema</th>%s</tr>%s</table></div>
+<h2>Tempo de cada etapa</h2><table style="width:auto">%s<tr><th>total</th><th>%s</th></tr></table></html>""" % (
+    html.escape(rod), time.strftime("%d/%m/%Y %H:%M UTC", time.gmtime()), aviso,
+    "".join("<th>%s</th>" % html.escape(v) for v in nomes.values()), "".join(linhas), tt, fmt(sum(tempos.values())))
+with open(out + ".tmp", "w", encoding="utf-8") as f: f.write(pag)
+os.chmod(out + ".tmp", 0o600); os.replace(out + ".tmp", out)
+PY
+}
+
+# ═══════════════════════════════ etapa a — a máquina ══════════════════════════════════════════════════════════════════
+etapa_a() {
+  etapa_ini a "a máquina"
+  [ "$(id -u)" = 0 ] || morrer "rode como root (entre com «sudo -i» e cole o comando de novo)"
+  . /etc/os-release 2>/dev/null
+  case "${ID:-}:${VERSION_ID:-}" in ubuntu:22.04|ubuntu:24.04) verde "Ubuntu ${VERSION_ID}" ;;
+    *) morrer "esta máquina é ${PRETTY_NAME:-desconhecida}; o atle-volta-total precisa de Ubuntu 22.04 ou 24.04" ;; esac
+  [ "$(uname -m)" = x86_64 ] || amarelo "a produção é x86_64 e esta é $(uname -m): pode dar erro na construção das imagens"
+  # 🔴 nunca na produção (nem numa máquina que já tem sistemas): só numa VPS nova, ou numa que esta volta começou
+  if [ ! -f "$ESTADO/maquina-da-volta" ]; then
+    if [ -d /opt/atle/prod ] || [ -d /opt/atle/apps ] || { command -v docker >/dev/null && [ -n "$(docker ps -aq 2>/dev/null)" ]; }; then
+      morrer "esta máquina JÁ TEM sistemas (/opt/atle ou contêineres). O atle-volta-total só roda numa VPS NOVA E VAZIA. Nada foi mexido."
+    fi
+    mkdir -p "$ESTADO"; chmod 700 "$ESTADO"; date -Is > "$ESTADO/maquina-da-volta"
+  fi
+  verde "máquina nova (ou a mesma volta continuando)"
+  local mem disco
+  mem=$(awk '/MemTotal/ {printf "%d", $2/1024/1024 + 0.5}' /proc/meminfo)
+  disco=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+  [ "$mem" -ge 4 ] || morrer "memória: ${mem} GB. A produção usa 8 GB (e ainda troca para o disco). Crie a VPS com 8 GB ou mais."
+  [ "$mem" -ge 8 ] && verde "memória: ${mem} GB" || amarelo "memória: ${mem} GB (a produção tem 8 GB; com menos, a construção das imagens fica lenta)"
+  [ "$disco" -ge 60 ] || morrer "disco livre: ${disco} GB. Precisa de pelo menos 60 GB (a conta exata sai na etapa d). Crie a VPS com disco maior."
+  verde "disco livre: ${disco} GB (a conta exata, com o tamanho da foto no Drive, sai na etapa d)"
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa b — programas ══════════════════════════════════════════════════════════════════
+etapa_b() {
+  etapa_ini b "os programas"
+  if ! feito b; then
+    info "instalando (uns minutos)…"
+    apt-get update -qq >> "$LOG_APT" 2>&1 || morrer "o apt-get update falhou (internet?). Veja $LOG_APT"
+    apt-get install -y -qq ca-certificates curl gnupg jq rclone rsync git python3 python3-pip tar gzip cron fail2ban util-linux >> "$LOG_APT" 2>&1 \
+      || morrer "a instalação dos programas falhou. Veja $LOG_APT"
+    if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
+      . /etc/os-release
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc || morrer "não baixei a chave do repositório do Docker"
+      chmod a+r /etc/apt/keyrings/docker.asc
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+      chmod 644 /etc/apt/sources.list.d/docker.list
+      apt-get update -qq >> "$LOG_APT" 2>&1
+      apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >> "$LOG_APT" 2>&1 \
+        || morrer "a instalação do Docker falhou. Veja $LOG_APT"
+    fi
+    systemctl enable --now docker >/dev/null 2>&1
+    # memória de troca de 4 GB, como a produção (a construção das imagens passa do teto sem ela)
+    if [ -z "$(swapon --show --noheadings 2>/dev/null)" ]; then
+      fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile \
+        && { grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab; } && info "memória de troca: 4 GB em /swapfile"
+    fi
+    marcar b
+  fi
+  local p falta=""
+  for p in docker rclone gpg jq rsync git python3 flock; do command -v "$p" >/dev/null || falta="$falta $p"; done
+  docker compose version >/dev/null 2>&1 || falta="$falta docker-compose"
+  docker info >/dev/null 2>&1 || falta="$falta (o Docker não responde)"
+  [ -z "$falta" ] || { desmarcar b; morrer "faltou:$falta"; }
+  verde "Docker $(docker version -f '{{.Server.Version}}' 2>/dev/null), compose $(docker compose version --short 2>/dev/null), $(rclone version 2>/dev/null | head -1), gpg, jq, rsync, git"
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa c — a senha ════════════════════════════════════════════════════════════════════
+chave_google_ok() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("type")=="service_account" and d.get("client_email") and d.get("private_key") else 1)' "$1" 2>/dev/null; }
+# abre o gdrive-backup.json.gpg com a senha: a chave do Google → $CHAVE_GOOGLE; os dados internos → volta-privado.json
+# (o pacote novo, desde 01/12/2026, é {"chave_google": {…}, "privado": {…}}; o antigo era só a chave). 1 = a senha não abriu.
+abrir_chave_cifrada() { # arquivo.gpg
+  local t; t=$(mktemp -d "$ESTADO/chave.XXXXXX")
+  if ! gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$SENHA" -o "$t/p.json" -d "$1" 2>/dev/null; then rm -rf "$t"; return 1; fi
+  python3 -I - "$t/p.json" "$t/chave.json" "$t/privado.json" <<'PY' || { rm -rf "$t"; return 1; }
+import json, os, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+ch, pv = (d.get("chave_google"), d.get("privado")) if "chave_google" in d else (d, None)
+os.umask(0o077)
+json.dump(ch, open(sys.argv[2], "w"))
+if pv is not None: json.dump(pv, open(sys.argv[3], "w"), ensure_ascii=False, indent=1)
+PY
+  chave_google_ok "$t/chave.json" || { rm -rf "$t"; return 1; }
+  mv -f "$t/chave.json" "$CHAVE_GOOGLE"; chmod 600 "$CHAVE_GOOGLE"
+  [ -s "$t/privado.json" ] && { mv -f "$t/privado.json" "$ESTADO/volta-privado.json"; chmod 600 "$ESTADO/volta-privado.json"; }
+  rm -rf "$t"; return 0
+}
+etapa_c() {
+  etapa_ini c "a senha dos backups"
+  local s tent=0 gpgf="" f
+  mkdir -p "$(dirname "$SENHA")" "$(dirname "$CHAVE_GOOGLE")"; chmod 700 "$(dirname "$CHAVE_GOOGLE")"
+  for f in "$AQUI/gdrive-backup.json.gpg" /root/gdrive-backup.json.gpg /root/volta/gdrive-backup.json.gpg; do [ -s "$f" ] && { gpgf=$f; break; }; done
+  while :; do
+    if [ ! -s "$SENHA" ]; then
+      tent=$((tent+1)); [ $tent -le 3 ] || morrer "três tentativas erradas. Confira a senha no gerenciador de senhas da Atle e rode de novo."
+      echo
+      echo "  👉 Digite a SENHA DOS BACKUPS (a do gerenciador de senhas da Atle) e aperte Enter."
+      echo "     Ela NÃO aparece na tela enquanto você digita. Isso é normal."
+      IFS= read -r -s -p "     Senha: " s < /dev/tty; echo
+      s=${s%$'\r'}
+      [ -n "$s" ] || { vermelho "a senha veio vazia. Tente de novo (copie e cole do gerenciador)."; continue; }
+      ( umask 077; printf '%s' "$s" > "$SENHA" ); s=""
+    fi
+    # a senha é conferida ABRINDO a chave cifrada (sempre que ela está aqui: também numa segunda rodada)
+    if [ -n "$gpgf" ]; then
+      if abrir_chave_cifrada "$gpgf"; then
+        verde "a senha ABRIU a chave do Google ($(basename "$gpgf")): a senha está certa"; break
+      fi
+      rm -f "$SENHA"
+      vermelho "a senha NÃO abriu a chave do Google: ela está errada. Tente de novo."
+      continue
+    fi
+    if chave_google_ok "$CHAVE_GOOGLE"; then verde "chave do Google já está no lugar (a senha é conferida ao abrir a foto)"; break; fi
+    echo
+    echo "  👉 Não achei a chave do Google cifrada (gdrive-backup.json.gpg) ao lado do script."
+    echo "     Digite o caminho do arquivo JSON da chave (ex.: /root/gdrive-backup.json) e aperte Enter:"
+    IFS= read -r -p "     Arquivo: " f < /dev/tty
+    if [ -f "$f" ] && chave_google_ok "$f"; then cp -f "$f" "$CHAVE_GOOGLE"; chmod 600 "$CHAVE_GOOGLE"; verde "chave do Google no lugar"; break; fi
+    vermelho "esse arquivo não é a chave de uma conta de serviço do Google"
+    tent=$((tent+1)); [ $tent -le 4 ] || morrer "não consegui a chave do Google"
+  done
+  carregar_privado && info "dados internos da volta: $VT_PRIVADO_DE" || amarelo "não achei os dados internos da volta (volta-privado.json): sigo sem a tabela de reserva das contas"
+  if [ -z "$TEAM_DRIVE" ]; then
+    echo "  👉 A chave cifrada é de antes de 01/12/2026 e não traz o Drive compartilhado. Digite o ID dele (o painel do Google Drive mostra; começa com 0A):"
+    IFS= read -r -p "     ID do Drive: " TEAM_DRIVE < /dev/tty
+    [[ "$TEAM_DRIVE" =~ ^[A-Za-z0-9_-]{10,64}$ ]] || morrer "esse ID não parece de um Drive compartilhado"
+  fi
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa d — o Drive ════════════════════════════════════════════════════════════════════
+rclone_conf_escrever() { # escopo (drive.readonly | drive)
+  [ -n "$TEAM_DRIVE" ] || carregar_privado || true
+  [ -n "$TEAM_DRIVE" ] || morrer "não sei qual é o Drive compartilhado dos backups (o volta-privado.json não veio): rode de novo desde a etapa c"
+  mkdir -p "$(dirname "$RCLONE_CONF")"; chmod 700 "$(dirname "$RCLONE_CONF")"
+  cat > "$RCLONE_CONF" <<X
+# escrito pelo atle-volta-total. scope = drive.readonly: esta VPS só LÊ o Drive dos backups (nunca grava por cima
+# do backup da produção). O «atle-volta-total --ligar» troca para scope = drive (ler e gravar), com confirmação.
+[gdrive]
+type = drive
+scope = $1
+service_account_file = $CHAVE_GOOGLE
+team_drive = $TEAM_DRIVE
+X
+  chmod 600 "$RCLONE_CONF"
+}
+etapa_d() {
+  etapa_ini d "o Google Drive (só leitura)"
+  if [ ! -f "$RCLONE_CONF" ] || ! grep -q '^\[gdrive\]' "$RCLONE_CONF"; then
+    rclone_conf_escrever drive.readonly; verde "rclone configurado: o Drive compartilhado dos backups, SÓ LEITURA"
+  else
+    grep -q 'scope = drive.readonly' "$RCLONE_CONF" && verde "rclone já configurado, só leitura" || amarelo "rclone já configurado com leitura E gravação (alguém rodou o --ligar?)"
+  fi
+  local dirs; dirs=$(rclone lsf --dirs-only "$REMOTO" 2> "$ESTADO/rclone.err")
+  echo "$dirs" | grep -qx 'servidor/' && echo "$dirs" | grep -qx 'cofre/' \
+    || morrer "o Drive não mostrou ${REMOTO#*:} (servidor/ e cofre/): $(head -c 200 "$ESTADO/rclone.err"). Confira a chave do Google."
+  verde "o Drive abre: $(echo "$dirs" | grep -c /) pastas em ${REMOTO#*:}"
+  lista_do_drive >/dev/null || morrer "não consegui listar o Drive: $(head -c 200 "$ESTADO/rclone.err")"
+  # o tamanho da foto: o servidor, o cofre e cada sistema do catálogo (o catálogo ainda não está aqui: vêm todos)
+  local chaves tot tb tt need livre
+  chaves=$(cut -d';' -f1 "$ESTADO/drive-lista.txt" | cut -d/ -f1 | sort -u | grep -v '\.' | grep -vxE 'teste|swgma' | tr '\n' ' ')
+  plano $chaves > "$ESTADO/plano.tsv" || morrer "não consegui montar o plano"
+  [ -s "$ESTADO/plano.tsv" ] || morrer "o Drive não tem backup até $DATA_ATE"
+  tot=$(awk -F'\t' '{s+=$4} END {print s+0}' "$ESTADO/plano.tsv")
+  tb=$(awk -F'\t' '$2=="banco" {s+=$4} END {print s+0}' "$ESTADO/plano.tsv")
+  tt=$((tot - tb))
+  # disco: os pacotes abertos (×3), os bancos por dentro (×25 do .gz, medido: Performance 52 MB → 1,1 GB) e 20 GB de imagens
+  need=$(( (tt*3 + tb*25) / 1000000000 + 20 ))
+  livre=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+  info "a foto no Drive: $(mb "$tot") para baixar ($(mb "$tb") de bancos, $(mb "$tt") de código e arquivos)"
+  [ "$livre" -ge "$need" ] || morrer "disco livre ${livre} GB; a volta precisa de uns ${need} GB. Aumente o disco da VPS."
+  verde "disco: precisa de uns ${need} GB, tem ${livre} GB livres"
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa e — o servidor e o cofre ═══════════════════════════════════════════════════════
+# /root/.ssh (as chaves de deploy do GitHub e o config com os apelidos github-*), /root/.segredos e as senhas soltas.
+# O authorized_keys é SOMADO (as chaves desta VPS nova continuam valendo; as da produção entram).
+desvios_servidor() { # o que do pacote do servidor NÃO vai direto para o lugar
+  printf '%s\n' "/etc/netplan=/root/volta-netplan-antigo" "/etc/cron.d=$ESTADO/agendamentos/cron.d" \
+    "/etc/systemd/system=$ESTADO/agendamentos/systemd" "/var/lib/docker/volumes=$ESTADO/volumes"
+}
+repor_root_do_cofre() {
+  local c="$ESTADO/raiz/cofre/chaves/root" r; r=$(R /root)
+  [ -d "$c" ] || return 0
+  if [ -d "$c/.ssh" ]; then
+    ( umask 077; mkdir -p "$r/.ssh" )
+    [ -f "$r/.ssh/authorized_keys" ] && cp -p "$r/.ssh/authorized_keys" "$ESTADO/authorized_keys.da-vps-nova"
+    rsync -a --exclude authorized_keys "$c/.ssh/" "$r/.ssh/"
+    cat "$ESTADO/authorized_keys.da-vps-nova" "$c/.ssh/authorized_keys" 2>/dev/null | awk 'NF && !v[$0]++' > "$r/.ssh/authorized_keys.novo"
+    chmod 600 "$r/.ssh/authorized_keys.novo"; mv -f "$r/.ssh/authorized_keys.novo" "$r/.ssh/authorized_keys"; chmod 700 "$r/.ssh"
+    info "/root/.ssh do cofre: $(ls "$c/.ssh" | grep -c '_deploy$\|_push$') chave(s) de deploy do GitHub e o config (authorized_keys somado)"
+  fi
+  [ -d "$c/.segredos" ] && { rsync -a "$c/.segredos/" "$r/.segredos/"; chmod 700 "$r/.segredos"; }
+  for f in .atle-go-db-senhas .flow_mariadb_root; do [ -f "$c/$f" ] && cp -p "$c/$f" "$r/$f"; done
+  return 0
+}
+etapa_e() {
+  etapa_ini e "o pacote do servidor e o cofre de chaves"
+  local a c spec n
+  if ! feito e; then
+    # o cofre primeiro: ele é a prova definitiva da senha (sem ela nada abre)
+    c=$(awk -F'\t' '$2=="cofre" {print $3; exit}' "$ESTADO/plano.tsv")
+    [ -n "$c" ] || morrer "o Drive não tem o cofre de chaves (atle-backups/cofre/) até $DATA_ATE"
+    rm -rf "$ESTADO/baixados/cofre"
+    a=$(baixar_um "$c" "$ESTADO/baixados/cofre") \
+      || { [ $? = 2 ] && rm -f "$SENHA"; morrer "o cofre de chaves não abriu ($(basename "$c")). Se a senha estava errada, rode de novo e digite a certa."; }
+    abrir_tars "$ESTADO/raiz/cofre" "$a" || morrer "o cofre abriu, mas o tar não"
+    n=$(find "$ESTADO/raiz/cofre" -name '*.env' -o -name .env | wc -l)
+    verde "cofre de chaves $(basename "$c" .tar.gz.gpg | sed 's/chaves-dos-sistemas-//'): ${n} arquivos .env"
+    # o pacote do servidor (completo da semana + diário)
+    mapfile -t PAC < <(baixar servidor sistema) || true
+    [ "${#PAC[@]}" -ge 1 ] || morrer "não baixei o pacote do servidor"
+    abrir_tars "$ESTADO/raiz/servidor" "${PAC[@]}" || morrer "o pacote do servidor não abriu: $(tail -c 200 "$ESTADO/tar.err")"
+    verde "pacote do servidor: $(printf '%s ' "${PAC[@]##*/}")"
+    spec=$(cat_sistema servidor "$ESTADO/raiz/servidor/opt/atle/cron/backups.conf")
+    [ -n "$spec" ] || morrer "o pacote do servidor não trouxe o catálogo (opt/atle/cron/backups.conf)"
+    # 🔴 a rede da VPS nova é outra: o netplan antigo vai para o lado, sem aplicar. Agendamentos vão para a espera (etapa h).
+    mapfile -t DESVIOS < <(desvios_servidor)
+    colocar_itens "$ESTADO/raiz/servidor" "$spec" "${DESVIOS[@]}" || morrer "não consegui pôr o pacote do servidor no lugar"
+    # a chave de cifra do Communicator e o que o cofre guarda fora dos .env
+    [ -d "$ESTADO/raiz/cofre/chaves/cofre" ] && { ( umask 077; mkdir -p "$(R /opt/atle/backups/cofre)" ); cp -p "$ESTADO/raiz/cofre/chaves/cofre/"* "$(R /opt/atle/backups/cofre)/" 2>/dev/null; }
+    repor_envs_do_cofre
+    repor_root_do_cofre
+    rm -rf "$ESTADO/raiz/servidor" "$ESTADO/baixados/servidor" "$a"
+    marcar e
+  fi
+  [ -f "$(R "$CATALOGO")" ] || morrer "o catálogo não está em $CATALOGO"
+  [ -f "$(R "$INV")/docker-inspect.json" ] || morrer "o inventário não está em $INV (vem no pacote do servidor)"
+  verde "no lugar: /opt/atle/infra, cron, scripts, segredos, .git, os .sh, /etc/fail2ban, CENR, catálogo e inventário"
+  [ -d /root/volta-netplan-antigo ] && amarelo "o netplan da produção ficou em /root/volta-netplan-antigo (NÃO foi aplicado: a rede desta VPS é outra)"
+  ( umask 022; mkdir -p /var/log/atle/cron /var/log/atle/atualizar /var/lock/atle /var/lib/atle/backups )
+  # o usuário do CENR (o serviço roda como «cenr»)
+  if [ -d "$(R /opt/cenr/rematricula)" ] && [ -z "$VT_RAIZ" ]; then
+    id cenr >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /opt/cenr/rematricula --shell /usr/sbin/nologin cenr
+    find /opt/cenr/rematricula -nouser -exec chown cenr:cenr {} + 2>/dev/null
+  fi
+  # o vigia, o atualizar e o envio leem o catálogo daqui: a partir de agora vale o que veio no pacote
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa f — infraestrutura ═════════════════════════════════════════════════════════════
+# as imagens de fora (caddy:latest, minio/minio:latest, postgres, mariadb, mysql, redis, n8n) na MESMA versão da foto:
+# o inventário guarda o digest de cada uma (docker-images-digests.txt, desde 01/12/2026). Baixa «repo@digest» e põe a
+# etiqueta de sempre; o compose acha a etiqueta e não baixa a versão nova.
+IMG_PY='
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8")); dig = {}
+for l in open(sys.argv[2], encoding="utf-8"):
+    p = l.rstrip("\n").split("\t")
+    if len(p) >= 2 and p[1].startswith("sha256:"): dig.setdefault(p[0], p[1])   # (o da foto tem 3 colunas: nome, digest, id)
+vistos = set()
+for c in d:
+    L = (c.get("Config") or {}).get("Labels") or {}
+    ref = (c.get("Config") or {}).get("Image", "")
+    if not L.get("com.docker.compose.project") or ref.startswith("atle/") or ref in vistos: continue
+    vistos.add(ref)
+    r = ref if ":" in ref.rsplit("/", 1)[-1] else ref + ":latest"
+    repo = r.rsplit(":", 1)[0]
+    print("%s\t%s" % (r, repo + "@" + dig[r] if r in dig else "-"))
+'
+imagens_fixas() { # → «imagem:etiqueta \t repo@sha256:…» (ou «-» quando o inventário não tem o digest)
+  local f; f="$(R "$INV")/docker-images-digests.txt"
+  [ -s "$f" ] || return 1
+  python3 -I -c "$IMG_PY" "$(R "$INV")/docker-inspect.json" "$f"
+}
+fixar_imagens() {
+  local ref dg n=0 sem=""
+  if ! imagens_fixas > "$ESTADO/imagens-fixas.tsv" 2>/dev/null; then
+    amarelo "o inventário não tem os digests (backup de antes de 01/12/2026): as imagens de fora vêm na versão de hoje do registro"; return 0
+  fi
+  while IFS=$'\t' read -r ref dg; do
+    if [ "$dg" = "-" ]; then sem="$sem $ref"; continue; fi
+    docker image inspect "$ref" >/dev/null 2>&1 && continue
+    docker pull -q "$dg" >> "$LOG_DOCKER" 2>&1 && docker tag "$dg" "$ref" && n=$((n+1)) || amarelo "não baixei $dg (fica a versão de hoje de $ref)"
+  done < "$ESTADO/imagens-fixas.tsv"
+  verde "imagens de fora na versão da foto: $n baixadas pelo digest$([ -n "$sem" ] && echo "; sem digest:$sem")"
+}
+# 🔒 Na VPS de TESTE o Caddy NUNCA pede certificado à Let's Encrypt com o domínio de produção: «local_certs» faz ele
+#    emitir os certificados com a CA interna dele (a checagem do quadro aceita esse certificado, curl -k). Numa volta
+#    REAL ele usa ACME normal: o desafio HTTP só passa depois que o DNS aponta para a VPS nova (até lá, o item 4 do
+#    quadro fica amarelo «sem certificado ainda»; o --quadro confere de novo depois da troca).
+caddy_certificado_interno() { # Caddyfile
+  local f=$1
+  grep -q '^[[:space:]]*local_certs' "$f" && return 0
+  awk 'BEGIN{feito=0} { print } !feito && /^\{[[:space:]]*$/ { print "\tlocal_certs        # atle-volta-total --teste: CA interna, nunca a Let'"'"'s Encrypt"; print "\tskip_install_trust"; feito=1 }' "$f" > "$f.teste" \
+    && cat "$f.teste" > "$f" && rm -f "$f.teste"
+  grep -q '^[[:space:]]*local_certs' "$f" && info "Caddy com certificado INTERNO (local_certs): a VPS de teste não pede certificado à Let's Encrypt" \
+    || vermelho "não consegui pôr local_certs no Caddyfile"
+}
+volumes_da_infra() { # os dados do Redis e do MinIO (pacote do servidor), com os contêineres criados e parados
+  local d v mp n=0
+  [ -d "$ESTADO/volumes" ] || return 0
+  for d in "$ESTADO/volumes"/*/_data; do
+    [ -d "$d" ] || continue
+    v=$(basename "$(dirname "$d")")
+    mp=$(docker volume inspect -f '{{.Mountpoint}}' "$v" 2>/dev/null) || { amarelo "o volume $v não foi criado pelo compose da infra"; continue; }
+    [ -n "$(ls -A "$mp" 2>/dev/null)" ] && continue
+    cp -a "$d/." "$mp/" && n=$((n+1))
+  done
+  [ "$n" -gt 0 ] && verde "dados da infra no lugar ($n volume(s): Redis, MinIO)"
+  return 0
+}
+# um contêiner na rede dada alcança a internet? (HTTP simples, sem redirecionamento; a bateria prova que o «não» é real)
+alcanca_internet() { docker run --rm --network "${1:-atle-network}" ${ATLE_VT_ROTULO:+--label "$ATLE_VT_ROTULO"} ${ATLE_VT_NOME_PROVA:+--name "$ATLE_VT_NOME_PROVA"} \
+                       postgres:16-alpine wget -q -T 6 -O /dev/null http://detectportal.firefox.com/success.txt >/dev/null 2>&1; }
+isolar_teste() { # VPS de teste: nada que sai de um contêiner chega à internet (a resposta a quem chama passa)
+  cat > /usr/local/sbin/atle-volta-isolamento <<'X'
+#!/bin/sh
+# Escrito pelo atle-volta-total --teste: os contêineres (redes br-*) não abrem conexão para fora da máquina.
+# Assim a VPS de teste nunca manda e-mail, SMS, WhatsApp, nem fala com a Meta, o Asaas ou o Telegram de verdade.
+for t in iptables ip6tables; do
+  command -v $t >/dev/null 2>&1 || continue
+  $t -N DOCKER-USER 2>/dev/null
+  $t -C DOCKER-USER -i br-+ ! -o br-+ -m conntrack --ctstate NEW -m comment --comment atle-volta-teste -j REJECT 2>/dev/null \
+    || $t -I DOCKER-USER 1 -i br-+ ! -o br-+ -m conntrack --ctstate NEW -m comment --comment atle-volta-teste -j REJECT
+done
+X
+  chmod 755 /usr/local/sbin/atle-volta-isolamento
+  local antes=nao; alcanca_internet && antes=sim
+  cat > /etc/systemd/system/atle-volta-isolamento.service <<'X'
+[Unit]
+Description=VPS de TESTE da Atle: os contêineres não falam com a internet (atle-volta-total --teste)
+After=docker.service
+Requires=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/atle-volta-isolamento
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+X
+  chmod 644 /etc/systemd/system/atle-volta-isolamento.service
+  systemctl daemon-reload; systemctl enable --now atle-volta-isolamento.service >/dev/null 2>&1
+  # prova: um contêiner na atle-network NÃO pode alcançar a internet
+  if alcanca_internet; then
+    morrer "o isolamento da VPS de teste NÃO funcionou (um contêiner alcançou a internet). Nenhum sistema foi ligado."
+  fi
+  [ "$antes" = sim ] || amarelo "antes do isolamento o contêiner de prova também não alcançava a internet: a prova vale menos" 
+  verde "isolamento de teste provado: um contêiner na atle-network não alcança a internet"
+}
+# 🔴 01/12/2026 (achado da bateria): na produção os infra/postgres/apps/*.conf são 600 do root, e o 01-apps.sh roda
+#    DENTRO do contêiner como «postgres» (uid 70 na imagem alpine): no primeiro arranque de um volume novo ele não lê
+#    os .conf, sai com erro e o atle-postgres não sobe. Os .conf passam a ser do uid 70 (continuam 600: só ele lê).
+pg_apps_legiveis() {
+  local f n=0
+  for f in "$(R /opt/atle/infra/postgres/apps)"/*.conf; do [ -f "$f" ] && chown 70:70 "$f" && n=$((n+1)); done
+  [ "$n" -gt 0 ] && info "os $n .conf do Postgres passaram a ser do uid 70 (o postgres do contêiner), ainda 600"
+  return 0
+}
+etapa_f() {
+  etapa_ini f "a infraestrutura (rede, Caddy, Postgres, MariaDB, Redis, MinIO)"
+  local faixa porta s
+  docker volume inspect atle-infra_pg_data >/dev/null 2>&1 || pg_apps_legiveis
+  if ! docker network inspect atle-network >/dev/null 2>&1; then
+    IFS=$'\t' read -r faixa porta < <(inv rede atle-network)
+    if [ -n "${faixa:-}" ]; then
+      docker network create --driver bridge --subnet "$faixa" --gateway "$porta" atle-network >/dev/null || morrer "não criei a rede atle-network"
+    else
+      docker network create atle-network >/dev/null || morrer "não criei a rede atle-network"
+    fi
+  fi
+  verde "rede atle-network $(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} (porta {{.Gateway}}){{end}}' atle-network) — a mesma da produção (o CENR e o «não fui eu» escutam em 172.18.0.1)"
+  info "baixando as imagens e subindo (uns minutos)…"
+  [ "$TESTE" = 1 ] && caddy_certificado_interno /opt/atle/infra/caddy/Caddyfile
+  fixar_imagens
+  docker compose -p atle-infra -f /opt/atle/infra/docker-compose.yml --project-directory /opt/atle/infra up --no-start >> "$LOG_DOCKER" 2>&1 \
+    || morrer "a infraestrutura não foi criada. Veja $LOG_DOCKER"
+  volumes_da_infra
+  docker compose -p atle-infra -f /opt/atle/infra/docker-compose.yml --project-directory /opt/atle/infra up -d >> "$LOG_DOCKER" 2>&1 \
+    || morrer "a infraestrutura não subiu. Veja $LOG_DOCKER"
+  for s in atle-postgres atle-mariadb atle-redis atle-minio; do
+    esperar_saudavel "$s" 240 && verde "$s saudável" || morrer "$s não ficou saudável em 4 minutos (docker logs $s)"
+  done
+  [ "$(docker inspect -f '{{.State.Status}}' atle-caddy 2>/dev/null)" = running ] && verde "atle-caddy rodando (os certificados saem quando o DNS apontar para cá)" \
+    || amarelo "o atle-caddy não ficou rodando (docker logs atle-caddy): os sites só abrem com ele"
+  [ "$TESTE" = 1 ] && isolar_teste
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa g — os sistemas ════════════════════════════════════════════════════════════════
+falha() { echo "vermelho|$2|atle-volta-total --so $1" > "$ESTADO/sistemas/$1"; [ -n "${3:-}" ] && quadro "$1" "$3" vermelho "$2"; vermelho "$1: $2"; return 1; }
+volta_sistema() { # chave
+  local k=$1 nome srv motor banco arq spec l rec svc_img ctx dfile img svc_srv a f vol mp p rel pasta
+  nome=$(cat_campo "$k" 2); srv=$(cat_campo "$k" 3); motor=$(cat_campo "$k" 4); banco=$(cat_campo "$k" 5); arq=$(cat_campo "$k" 8)
+  titulo "$k · $nome"
+  local T0; T0=$(date +%s)
+  echo "andamento|começou|" > "$ESTADO/sistemas/$k"
+
+  # 1. o código, o .env e o compose (pacote «sistema»), no caminho de sempre
+  if ! feito "g.$k.sistema"; then
+    spec=$(cat_sistema "$k")
+    if [ -n "$spec" ]; then
+      mapfile -t PAC < <(baixar "$k" sistema)
+      [ "${#PAC[@]}" -ge 1 ] || { falha "$k" "não baixei o pacote «sistema»"; return 1; }
+      abrir_tars "$ESTADO/raiz/$k" "${PAC[@]}" || { falha "$k" "o pacote «sistema» não abriu"; return 1; }
+      colocar_itens "$ESTADO/raiz/$k" "$spec" || { falha "$k" "não pus o código no lugar"; return 1; }
+      for p in ${spec//,/ }; do case "$p" in dir:*) repor_excluidos "$(R "${p#dir:}")" ;; esac; done
+      repor_envs_do_cofre
+      rm -rf "$ESTADO/raiz/$k"
+      verde "código no lugar ($(printf '%s ' "${PAC[@]##*/}"))"
+    else
+      amarelo "o catálogo não tem @sistema de $k"
+    fi
+    marcar "g.$k.sistema"
+  else
+    verde "código já estava no lugar"
+  fi
+  dc_de "$k" || { falha "$k" "o inventário não diz qual é o projeto compose (escritores: $(cat_campo "$k" 7))"; return 1; }
+  [ -n "$DC_DIR" ] && [ -d "$DC_DIR" ] || { falha "$k" "a pasta do compose $DC_DIR não veio no pacote"; return 1; }
+  dc config -q >> "$LOG_DOCKER" 2>&1 || { falha "$k" "o docker-compose de $DC_P não confere (docker compose config): veja $LOG_DOCKER"; return 1; }
+
+  # 2. o servidor do banco, se ele é do próprio sistema (performance-mysql, flow-mariadb, desenvolve-mysql)
+  l=$(inv projeto "$srv"); svc_srv=$(echo "$l" | cut -f5)
+  if [ -n "$l" ] && [ "$(echo "$l" | cut -f1)" = "$DC_P" ]; then
+    dc up -d "$svc_srv" >> "$LOG_DOCKER" 2>&1 || { falha "$k" "o banco $srv não subiu"; return 1; }
+  fi
+  esperar_saudavel "$srv" 300 || { falha "$k" "o servidor de banco $srv não está saudável"; return 1; }
+
+  # 3. o banco (o mais novo que passou na prova), num banco vazio, conferido tabela por tabela
+  if [ "$banco" != "-" ] && ! feito "g.$k.banco"; then
+    mapfile -t PAC < <(baixar "$k" banco)
+    f=${PAC[0]:-}; [ -f "$f" ] || { falha "$k" "não baixei o banco"; return 1; }
+    info "voltando o banco $banco ($(mb "$(stat -c%s "$f")") comprimido) em $srv…"
+    if [ "$motor" = postgres ]; then voltar_banco_pg "$k" "$srv" "$banco" "$f" || { falha "$k" "o banco $banco não voltou" banco; return 1; }
+    else voltar_banco_mysql "$k" "$srv" "$banco" "$f" || { falha "$k" "o banco $banco não voltou" banco; return 1; }
+         contas_mysql "$k" "$srv" "$banco" || { falha "$k" "as contas do banco não foram criadas" banco; return 1; }; fi
+    if [ -f "$f.contagens" ]; then
+      a=$(conferir_contagens "$f.contagens" "$ESTADO/contagens.voltou") || { falha "$k" "o banco voltou diferente: $a" banco; return 1; }
+      verde "banco $banco: $a ($(basename "$f"))"; quadro "$k" banco verde "$banco: $a"
+    else
+      amarelo "banco $banco voltou, mas o backup não trouxe .contagens para conferir"; quadro "$k" banco amarelo "$banco voltou sem .contagens para conferir"
+    fi
+    rm -f "$f"; marcar "g.$k.banco"
+  elif [ "$banco" != "-" ]; then verde "banco $banco já tinha voltado"; fi
+  [ "$banco" = "-" ] && quadro "$k" banco cinza "não tem banco"
+
+  # só banco: ninguém do compose escreve nele (consultas: a carga é um processo da VPS; desenv*: só o MySQL)
+  if [ "$(cat_campo "$k" 7)" = "-" ]; then
+    if [ "$k" = consultas ] && [ -d "$(R /opt/atle/siga-consultas)" ]; then
+      ( umask 022; mkdir -p "$(R /opt/atle/siga-consultas)/vendor" "$(R /opt/atle/siga-consultas)/arquivo" )
+      [ -e "$(R /opt/atle/siga-consultas)/vendor/PyMySQL-1.1.1-py3-none-any.whl" ] \
+        || python3 -m pip download -q --no-deps --only-binary=:all: PyMySQL==1.1.1 -d "$(R /opt/atle/siga-consultas)/vendor" >> "$LOG_DOCKER" 2>&1 \
+        || amarelo "não baixei o PyMySQL 1.1.1 para /opt/atle/siga-consultas/vendor (a carga do SIGA precisa dele)"
+    fi
+    quadro "$k" saude cinza "só banco (o $srv está de pé: $(docker inspect -f '{{.State.Status}}' "$srv" 2>/dev/null))"
+    quadro "$k" arquivos cinza "não tem arquivos"
+    echo "verde|$(dur $(( $(date +%s) - T0 ))) (só banco)|" > "$ESTADO/sistemas/$k"
+    verde "$k: banco no lugar no $srv (só banco: nenhum contêiner escreve nele)"
+    return 0
+  fi
+
+  # 4. a imagem, construída do código (as imagens atle/* não vão no backup)
+  if ! feito "g.$k.imagem"; then
+    rec=$(echo "$RECEITAS" | awk -F'|' -v k="$k" '$1==k')
+    svc_img=""
+    if [ -n "$rec" ]; then
+      IFS='|' read -r _ svc_img ctx dfile img <<< "$rec"
+      [ -f "$(R "$ctx")/$dfile" ] || { falha "$k" "falta $ctx/$dfile para construir a imagem"; return 1; }
+      info "construindo $img a partir de $ctx (uns minutos)…"
+      "${PESADO[@]}" docker build -t "$img" -f "$(R "$ctx")/$dfile" "$(R "$ctx")" >> "$LOG_DOCKER" 2>&1 \
+        || { falha "$k" "a construção da imagem $img falhou (veja $LOG_DOCKER)"; return 1; }
+      verde "imagem $img construída do código de $ctx"
+    fi
+    # os outros serviços com «build:» (ex.: avalia-frontend, dominio-ponte), pelo compose; o da receita nunca
+    while IFS=$'\t' read -r a img; do
+      [ -n "$a" ] && [ "$a" != "$svc_img" ] || continue
+      info "construindo o serviço $a pelo compose…"
+      "${PESADO[@]}" docker compose "${DC_ARGS[@]}" build "$a" >> "$LOG_DOCKER" 2>&1 || { falha "$k" "a construção do serviço $a falhou"; return 1; }
+      verde "serviço $a construído"
+    done < <(dc config --format json 2>/dev/null | jq -r '.services | to_entries[] | select(.value.build != null) | .key + "\t" + (.value.image // "")')
+    marcar "g.$k.imagem"
+  fi
+
+  # 5. os arquivos (fotos e anexos), com o sistema PARADO: os contêineres são criados sem ligar
+  dc up --no-start --no-build >> "$LOG_DOCKER" 2>&1 || { falha "$k" "o compose não criou os contêineres (docker compose up --no-start)"; return 1; }
+  if ! feito "g.$k.arquivos"; then
+    case "$arq" in
+      -|"") quadro "$k" arquivos cinza "não tem arquivos" ;;
+      proprio)
+        if [ "$k" = condominium ]; then
+          rel=$(awk -F'\t' -v k="$k" '$1==k && $2=="proprio" {print $3}' "$ESTADO/plano.tsv")
+          if [ -n "$rel" ]; then
+            a=$(baixar_um "$rel" "$ESTADO/baixados/$k/proprio") || { falha "$k" "não baixei as fotos (cópia própria)"; return 1; }
+            mp=$(docker volume inspect -f '{{.Mountpoint}}' condominium_condominium-fotos 2>/dev/null) || { falha "$k" "o volume das fotos não existe"; return 1; }
+            tar -xzf "$a" -C "$mp" || { falha "$k" "as fotos não abriram" arquivos; return 1; }
+            n=$(tar -tzf "$a" | grep -vc '/$'); x=$(find "$mp" -type f | wc -l)
+            [ "$x" -ge "$n" ] && quadro "$k" arquivos verde "fotos (cópia própria): $n arquivos da foto, $x no volume" || { falha "$k" "fotos: $x de $n no volume" arquivos; return 1; }
+            rm -f "$a"; verde "fotos do Condominium: $(basename "$a")"
+          else amarelo "o Drive não tem a cópia própria das fotos do Condominium"; fi
+        fi ;;                                              # o GO volta os arquivos com o sistema de pé (passo 7)
+      *)
+        mapfile -t PAC < <(baixar "$k" arquivos)
+        [ "${#PAC[@]}" -ge 1 ] || { falha "$k" "não baixei os arquivos (fotos e anexos)"; return 1; }
+        abrir_tars "$ESTADO/raiz/$k-arquivos" "${PAC[@]}" || { falha "$k" "o pacote de arquivos não abriu"; return 1; }
+        for p in ${arq//,/ }; do
+          case "$p" in
+            vol:*) vol=${p#vol:}
+                   docker volume inspect "$vol" >/dev/null 2>&1 || docker volume create "$vol" >/dev/null
+                   mp=$(docker volume inspect -f '{{.Mountpoint}}' "$vol")
+                   [ -d "$ESTADO/raiz/$k-arquivos/var/lib/docker/volumes/$vol/_data" ] \
+                     && cp -a "$ESTADO/raiz/$k-arquivos/var/lib/docker/volumes/$vol/_data/." "$mp/" || { falha "$k" "não copiei o volume $vol" arquivos; return 1; }
+                   a=$(conferir_copia "$ESTADO/raiz/$k-arquivos/var/lib/docker/volumes/$vol/_data" "$mp"); rca=$?
+                   [ $rca = 2 ] && { cor_arq=amarelo; a="🟡 $a"; } || [ $rca = 0 ] || { falha "$k" "volume $vol: $a" arquivos; return 1; }
+                   txt="${txt:-}$vol: $a; " ;;
+            dir:*) pasta=${p#dir:}
+                   [ -d "$ESTADO/raiz/$k-arquivos$pasta" ] && { ( umask 022; mkdir -p "$pasta" ); rsync -a "$ESTADO/raiz/$k-arquivos$pasta/" "$pasta/"; } || { falha "$k" "não copiei $pasta" arquivos; return 1; }
+                   a=$(conferir_copia "$ESTADO/raiz/$k-arquivos$pasta" "$pasta"); rca=$?
+                   [ $rca = 2 ] && { cor_arq=amarelo; a="🟡 $a"; } || [ $rca = 0 ] || { falha "$k" "$pasta: $a" arquivos; return 1; }
+                   txt="${txt:-}$pasta: $a; " ;;
+          esac
+        done
+        rm -rf "$ESTADO/raiz/$k-arquivos"; for a in "${PAC[@]}"; do rm -f "$a"; done
+        quadro "$k" arquivos "${cor_arq:-verde}" "${txt%; }"; txt=""; cor_arq=""
+        verde "arquivos no lugar e conferidos: $arq" ;;
+    esac
+    marcar "g.$k.arquivos"
+  fi
+
+  # 6. sobe
+  dc up -d --no-build >> "$LOG_DOCKER" 2>&1 || { falha "$k" "o sistema não subiu (docker compose up -d): veja $LOG_DOCKER"; return 1; }
+
+  # 7. GO: os arquivos vêm da cópia própria, cifrada com a chave dele; quem abre é o próprio GO
+  if [ "$k" = go ] && ! feito "g.$k.proprio"; then
+    esperar_saudavel atle-go-backend 300
+    rel=$(awk -F'\t' '$1=="go" && $2=="proprio" {print $3}' "$ESTADO/plano.tsv")
+    if [ -n "$rel" ]; then
+      a=$(baixar_um "$rel" /opt/atle/backups/atle-go/volta) || { falha "$k" "não baixei a cópia própria dos arquivos do GO"; return 1; }
+      docker exec -u 0 atle-go-backend sh -c 'rm -rf /tmp/volta-arquivos && php scripts/restaurar_backup.php arquivos "/var/www/html/storage/backups/volta/$1" /tmp/volta-arquivos \
+          && for p in storage/documentos storage/fechamentos public/fotos; do [ -d "/tmp/volta-arquivos/$p" ] || continue; o=$(stat -c %u:%g "/var/www/html/$p"); cp -a "/tmp/volta-arquivos/$p/." "/var/www/html/$p/" && chown -R "$o" "/var/www/html/$p"; done; rm -rf /tmp/volta-arquivos' sh "$(basename "$a")" >> "$LOG_DOCKER" 2>&1 \
+        || { falha "$k" "o GO não abriu a cópia própria dos arquivos (restaurar_backup.php): veja $LOG_DOCKER"; return 1; }
+      rm -rf /opt/atle/backups/atle-go/volta; verde "arquivos do GO: $(basename "$a") (aberto pelo próprio GO)"
+      quadro "$k" arquivos verde "cópia própria $(basename "$a") aberta pelo GO (ele confere a autenticação de cada bloco)"
+    else amarelo "o Drive não tem a cópia própria dos arquivos do GO"; fi
+    marcar "g.$k.proprio"
+  fi
+
+  # 8. a saúde: a de cada contêiner (Docker) e a do sistema (a mesma do atualizar.sh)
+  local c svc rod ruins=""
+  while IFS=$'\t' read -r c svc rod; do
+    [ "$rod" = sim ] || continue                        # o que estava parado na produção continua parado
+    esperar_saudavel "$c" 300 || ruins="$ruins $c"
+  done < <(inv conteineres "$DC_P")
+  [ -z "$ruins" ] || { falha "$k" "não ficou saudável:$ruins (docker logs <nome>)" saude; return 1; }
+  saude_de "$k" || { falha "$k" "o sistema subiu mas não respondeu à checagem de saúde (a mesma do atualizar.sh)" saude; return 1; }
+  quadro "$k" saude verde "$(inv conteineres "$DC_P" | awk -F'\t' '$3=="sim"' | wc -l) contêiner(es) de pé e saudáveis; a saúde do atualizar.sh respondeu"
+  echo "verde|$(dur $(( $(date +%s) - T0 )))|" > "$ESTADO/sistemas/$k"
+  verde "$k NO AR e saudável ($(dur $(( $(date +%s) - T0 ))))"
+}
+etapa_g() {
+  etapa_ini g "os sistemas, um por vez"
+  mkdir -p "$ESTADO/sistemas"
+  local k lista n=0 ruins=0
+  if [ -n "$SO" ]; then lista=$SO; else lista=$(ordem_das_chaves); fi
+  for k in $lista; do
+    n=$((n+1))
+    [ -n "$(cat_campo "$k" 1)" ] || { vermelho "$k não está no catálogo ($CATALOGO)"; ruins=$((ruins+1)); continue; }
+    if [ -z "$SO" ] && grep -q '^verde' "$ESTADO/sistemas/$k" 2>/dev/null; then verde "$k já tinha voltado"; continue; fi
+    volta_sistema "$k" || ruins=$((ruins+1))
+  done
+  # o CENR (rematricula) vem no pacote do servidor e roda pelo systemd (etapa h)
+  [ "$ruins" = 0 ] && verde "todos os $n sistemas voltaram" || vermelho "$ruins de $n sistema(s) em vermelho (o resumo diz o comando de cada um)"
+  etapa_fim "$ruins"
+}
+
+# ═══════════════════════════════ etapa h — agendamentos ═══════════════════════════════════════════════════════════════
+cron_desligar() { # arquivo nome → o arquivo com as linhas que falam para fora comentadas (e a lista em desligados.txt)
+  VT_TESTE="$TESTE" VT_LOCAIS="$CRON_LOCAIS" VT_MARCA="$MARCA_CRON" VT_ARQ="$2" VT_LISTA="$ESTADO/desligados.txt" awk '
+    /^[[:space:]]*(#|$)/ || /^[A-Z_]+=/ { print; next }
+    { if (ENVIRON["VT_TESTE"] == "1" || $0 !~ ENVIRON["VT_LOCAIS"]) { print ENVIRON["VT_MARCA"] $0; print ENVIRON["VT_ARQ"] ": " $0 >> ENVIRON["VT_LISTA"] } else print }' "$1"
+}
+etapa_h() {
+  etapa_ini h "agendamentos e vigias (o que fala para fora fica DESLIGADO)"
+  local f dst n_lig=0 n_des=0 u lig=""
+  : > "$ESTADO/desligados.txt"
+  if [ -d "$ESTADO/agendamentos/cron.d" ]; then
+    for f in "$ESTADO/agendamentos/cron.d"/*; do
+      [ -f "$f" ] || continue
+      dst=/etc/cron.d/$(basename "$f")
+      cron_desligar "$f" "$(basename "$f")" > "$dst.tmp"
+      chmod 644 "$dst.tmp"; mv -f "$dst.tmp" "$dst"
+    done
+    n_des=$(wc -l < "$ESTADO/desligados.txt")
+    n_lig=$(cat /etc/cron.d/atle* /etc/cron.d/condominium 2>/dev/null | grep -vE '^[[:space:]]*(#|$)|^[A-Z_]+=' | wc -l)
+    verde "cron.d no lugar: $n_lig linha(s) locais ligadas, $n_des desligada(s) com a marca «${MARCA_CRON% }»"
+  fi
+  if [ -d "$ESTADO/agendamentos/systemd" ]; then
+    for f in "$ESTADO/agendamentos/systemd"/*; do [ -f "$f" ] && install -m 644 "$f" /etc/systemd/system/; done
+    systemctl daemon-reload
+    for u in $SYSTEMD_PRODUCAO; do
+      [ -f "/etc/systemd/system/$u" ] || continue
+      if [ "$TESTE" = 0 ] && [[ " $SYSTEMD_LOCAIS " == *" $u "* ]]; then
+        systemctl enable --now "$u" >/dev/null 2>&1 && lig="$lig $u" || amarelo "$u não ligou (systemctl status $u)"
+      else
+        systemctl disable --now "$u" >/dev/null 2>&1; echo "systemd: $u" >> "$ESTADO/desligados.txt"
+      fi
+    done
+    verde "systemd no lugar; ligadas:${lig:- nenhuma}"
+  fi
+  [ -d /etc/systemd/journald.conf.d ] && systemctl restart systemd-journald >/dev/null 2>&1 && verde "journald com a retenção da produção (journald.conf.d)"
+  systemctl restart fail2ban >/dev/null 2>&1 && verde "fail2ban com a configuração da produção" || amarelo "o fail2ban não reiniciou"
+  systemctl restart cron >/dev/null 2>&1
+  amarelo "DESLIGADOS até o «atle-volta-total --ligar» ($(wc -l < "$ESTADO/desligados.txt")): avisos e e-mails, webhooks e Meta, financeiro, vigia,"
+  info "atualizações do GitHub (atle-atualizacoes-vigia), envio ao Drive (varredura, rotinas, cofre). A lista: $ESTADO/desligados.txt"
+  info "O Drive está SÓ LEITURA nesta VPS: o envio da noite não grava por cima do backup da produção."
+  etapa_fim
+}
+
+# ═══════════════════════════════ etapa i — o quadro e o resumo ═════════════════════════════════════════════════════════
+quadro_tela_e_html() {
+  local k i c t ip ic; ip=$(ip_desta_vps)
+  info "conferindo o Caddy de cada domínio (curl --resolve <domínio>:443:127.0.0.1) e o DNS público (só leitura)…"
+  for k in $(ordem_das_chaves); do
+    [ -f "$ESTADO/quadro/$k.tsv" ] || continue
+    [ "$(quadro_de "$k" saude | cut -f1)" = cinza ] && { quadro "$k" caddy cinza "só banco"; quadro "$k" dns cinza "só banco"; continue; }
+    quadro_caddy_dns "$k" "$ip"
+  done
+  echo; echo "  O QUADRO, POR SISTEMA (1 banco · 2 de pé + saúde · 3 arquivos · 4 Caddy · 5 DNS)"
+  for k in $(ordem_das_chaves); do
+    printf '   %-19s' "$k"
+    for i in $QUADRO_ITENS; do
+      IFS=$'\t' read -r c t < <(quadro_de "$k" "$i"; echo)
+      case "${c:-}" in verde) ic=✅ ;; vermelho) ic=🔴 ;; amarelo) ic=🟡 ;; *) ic=⚪ ;; esac
+      printf ' %s' "$ic"
+    done; echo
+    for i in $QUADRO_ITENS; do
+      IFS=$'\t' read -r c t < <(quadro_de "$k" "$i"; echo)
+      case "${c:-}" in vermelho|amarelo) printf '        %s: %s\n' "$i" "$t" ;; esac
+    done
+  done
+  QUADRO_HTML=/var/log/atle/volta-total-$(date +%Y%m%d).html
+  quadro_html "$QUADRO_HTML" && echo "  O mesmo quadro, para abrir no navegador: $QUADRO_HTML"
+}
+# ═══════════════════════════════ etapa i — o resumo ═══════════════════════════════════════════════════════════════════
+etapa_i() {
+  etapa_ini i "o resumo"
+  local k s m cmd e tot=0 ip dom
+  quadro_tela_e_html
+  for k in $(ordem_das_chaves); do
+    [ -f "$ESTADO/sistemas/$k" ] || continue
+    IFS='|' read -r s m cmd < "$ESTADO/sistemas/$k"
+    [ "$s" = verde ] || printf '   🔴 %s: tentar de novo só ele: %s\n' "$k" "$cmd"
+  done
+  if [ -f /etc/systemd/system/cenr-rematricula.service ]; then
+    if systemctl is-active --quiet cenr-rematricula; then printf '   ✅ %-20s no ar (systemd)\n' cenr-rematricula
+    else printf '   ⚪ %-20s desligado%s\n' cenr-rematricula "$([ "$TESTE" = 1 ] && echo ' (VPS de teste)')"; fi
+  fi
+  echo; echo "  NÃO VOLTAM DE PROPÓSITO (ensaio e sandbox, fora do catálogo de backups)"
+  echo "     bancos: $NAO_VOLTAM_BANCOS"
+  echo "     sistemas: $NAO_VOLTAM_SISTEMAS"
+  echo "  FORA DO BACKUP SEM QUERER (projeto do inventário que não é de nenhum sistema do catálogo nem dos de cima):"
+  local cobertos=" atle-infra "
+  for k in $(cat_linhas | cut -d'|' -f1); do dc_de "$k" >/dev/null 2>&1 && cobertos="$cobertos$DC_P "; done
+  cobertos="$cobertos$NAO_VOLTAM_SISTEMAS "
+  inv projetos | cut -f1 | while read -r p; do [[ "$cobertos" == *" $p "* ]] || printf '   🔴 %s\n' "$p"; done
+  echo; echo "  TEMPO (o ensaio cronometrado)"
+  for e in a b c d e f g h i; do
+    s=$(awk -F'\t' -v r="$RODADA" -v e="$e" '$1==r && $2==e {s+=$3} END {print s+0}' "$ESTADO/tempos.tsv" 2>/dev/null)
+    [ "$e" = i ] && s=$(( $(date +%s) - T_ETAPA ))
+    tot=$((tot+s)); printf '   etapa %s  %s\n' "$e" "$(dur "$s")"
+  done
+  printf '   TOTAL desta rodada  %s\n' "$(dur "$tot")"
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") print $(i+1)}')
+  echo; echo "  NA CLOUDFLARE (o titular): troque o IP de cada domínio abaixo para  ${ip:-<o IP desta VPS>}"
+  for f in /opt/atle/infra/caddy/sites/*.caddy; do
+    sed -nE 's/^([a-z0-9.-]+\.[a-z]{2,}([ ,]+[a-z0-9.-]+\.[a-z]{2,})*)[[:space:]]*\{.*/\1/p' "$f"
+  done | tr ', ' '\n\n' | grep -E '\.' | sort -u | sed 's/^/     /'
+  echo "     (app.atle.com.br fica FORA do proxy da Cloudflare — nuvem cinza —, como hoje: ele serve o SMTP)"
+  [ -n "$ip" ] && [ -n "$IP_ANTIGO" ] && grep -qF "$IP_ANTIGO" /opt/atle/infra/caddy/Caddyfile 2>/dev/null && {
+    echo "     O Caddyfile ainda cita o IP antigo $IP_ANTIGO (lista do acesso direto). Depois da troca:"
+    echo "       sed -i 's/$IP_ANTIGO/$ip/g' /opt/atle/infra/caddy/Caddyfile && docker exec atle-caddy caddy reload --config /etc/caddy/Caddyfile"; }
+  echo
+  if [ "$TESTE" = 1 ]; then
+    echo "  ⚠️  ESTA É UMA VPS DE TESTE: os sistemas não falam com a internet e os agendamentos estão desligados. NÃO troque o DNS."
+  else
+    echo "  Conferiu tudo e esta VPS virou a produção? Rode:  atle-volta-total --ligar"
+  fi
+  echo "  People, Performance e os outros estão na versão da foto. A próxima rodada do atualizar.sh segue o main do GitHub"
+  echo "  (as chaves de deploy voltaram do cofre para /root/.ssh; o atualizar.sh só roda depois do --ligar)."
+  echo "  Registro completo: $LOG"
+  etapa_fim
+}
+
+# ═══════════════════════════════ --ligar ══════════════════════════════════════════════════════════════════════════════
+ligar() {
+  [ "$(id -u)" = 0 ] || morrer "rode como root"
+  [ -f "$ESTADO/modo-teste" ] && morrer "esta VPS foi montada com --teste. Uma VPS de teste nunca vira produção: monte outra sem --teste."
+  echo "  Isto liga TUDO que fala para fora: avisos, e-mails, webhooks, Meta, financeiro, vigia, atualizações do GitHub,"
+  echo "  e o envio ao Google Drive (esta VPS passa a gravar o backup no lugar da produção antiga)."
+  echo "  Só faça isto se o DNS já aponta para cá e a VPS antiga está DESLIGADA."
+  local r u
+  IFS= read -r -p "  Para confirmar, digite LIGAR e aperte Enter: " r < /dev/tty
+  [ "$r" = LIGAR ] || { echo "  Nada foi ligado."; exit 0; }
+  sed -i "s/^${MARCA_CRON}//" /etc/cron.d/* && verde "cron.d: todas as linhas ligadas"
+  systemctl daemon-reload
+  for u in $SYSTEMD_PRODUCAO; do [ -f "/etc/systemd/system/$u" ] && systemctl enable --now "$u" >/dev/null 2>&1; done
+  verde "systemd: as unidades da produção ligadas"
+  sed -i 's/^scope = drive.readonly$/scope = drive/' "$RCLONE_CONF" && verde "Google Drive: leitura E gravação"
+  date -Is > "$ESTADO/ligado"; systemctl restart cron
+  echo "  Pronto. Esta VPS é a produção."
+}
+
+# ═══════════════════════════════ A VOLTA PELA FOTO (o caminho principal desde 01/12/2026) ═══════════════════════════════
+# A foto (foto.sh, restic em gdrive:atle-backups/foto) tem a máquina INTEIRA de uma hora só: arquivos (/opt, /etc, /root…),
+# os volumes de produção que não são banco, as imagens em uso (docker save: nada é construído), um dump lógico de cada banco
+# com as contagens de linhas e o inventário (docker inspect, composes, o que roda). As etapas a, b, c, h e i são as mesmas;
+# d, e, f e g mudam:
+#   d. o Drive + a foto  — abre o repositório SÓ LENDO (restic --no-lock, rclone drive.readonly), escolhe a foto (a mais nova
+#                          completa e SEM ERRO; --data AAAAMMDD = a mais nova até aquele dia de Brasília; --foto <rodada>,
+#                          mesmo uma com erro, com aviso), lê o inventário, mede
+#   e. os arquivos       — /opt /root /var/lib/atle /usr/local /home /srv /var/backups no lugar; /etc numa pasta de espera e
+#                          só o que é da Atle vai para o lugar (fail2ban, journald, logrotate, sysctl; cron.d e systemd para a
+#                          etapa h, que desliga o que fala para fora); o netplan da produção fica de lado; os usuários de
+#                          serviço com o mesmo número; o rclone volta a SÓ LEITURA; os volumes descem para uma pasta de espera
+#   f. infraestrutura    — as imagens com «docker load» (conferidas pelo id), a rede atle-network, a infra com os volumes
+#                          dela (Caddy com os certificados, MinIO, Redis, o SSL do Postgres), e os bancos do atle-postgres e
+#                          do atle-mariadb: contas/papéis primeiro, cada banco conferido no sha256 e nas contagens
+#   g. os projetos       — um por vez: criados sem ligar, volumes no lugar (sha256 arquivo por arquivo), o servidor de banco
+#                          próprio (performance-mysql, flow-mariadb, desenvolve-mysql) com os bancos, e sobe; saúde.
+# O modo antigo (os pacotes .tar.gz.gpg de cada sistema) continua de reserva: atle-volta-total --pacotes
+FOTO_REPO_VT=${ATLE_VT_FOTO_REPO:-rclone:${REMOTO}/foto}
+RESTIC_VERSAO=0.18.1
+RESTIC_SHA256_BZ2=680838f19d67151adba227e1570cdd8af12c19cf1735783ed1ba928bc41f363d   # restic_0.18.1_linux_amd64.bz2 (SHA256SUMS assinado pela chave CF8F18F2844575973F79D4E191A6868BD3F7A907)
+vr() { # restic só lendo (--no-lock: o Drive está em drive.readonly nesta VPS; a foto nunca é alterada pela volta)
+  RESTIC_REPOSITORY="$FOTO_REPO_VT" RESTIC_PASSWORD_FILE="$SENHA" RESTIC_CACHE_DIR=${ATLE_VT_RESTIC_CACHE:-/var/cache/restic} \
+    restic --no-lock -o rclone.args="serve restic --stdio --drive-chunk-size 32M" "$@"
+}
+instalar_restic() {
+  local d
+  [ "$(restic version 2>/dev/null | awk '{print $2}')" = "$RESTIC_VERSAO" ] && return 0
+  d=$(mktemp -d); curl -fsSL --retry 3 -o "$d/r.bz2" "https://github.com/restic/restic/releases/download/v$RESTIC_VERSAO/restic_${RESTIC_VERSAO}_linux_amd64.bz2" \
+    || { rm -rf "$d"; return 1; }
+  echo "$RESTIC_SHA256_BZ2  $d/r.bz2" | sha256sum -c --quiet - || { rm -rf "$d"; vermelho "o restic baixado não confere no sha256"; return 1; }
+  bunzip2 -c "$d/r.bz2" > "$d/restic" && install -m 755 "$d/restic" /usr/local/bin/restic; rm -rf "$d"
+  [ "$(restic version 2>/dev/null | awk '{print $2}')" = "$RESTIC_VERSAO" ]
+}
+FINV=""   # a pasta do inventário da foto escolhida (vem da etapa d)
+fv_inv() { FINV="$ESTADO/foto-inv"; INV="$FINV"; VT_RAIZ=""; }
+fv_manifesto() { awk -F'\t' -v t="$1" 'NR>1 && $1==t' "$FINV/manifesto.tsv"; }   # tipo → linhas do manifesto
+fv_snap_de() { awk -F'\t' -v n="$1" 'NR>1 && $2==n {print $5; exit}' "$FINV/manifesto.tsv"; }
+fv_rodadas() { # → $ESTADO/foto-rodadas.tsv (rodada \t completa(sim|nao) \t inventario \t caminho \t estado)
+  # «completa» = terminou SEM ERRO e com todas as partes: o inventário (o último snapshot) leva a etiqueta «integra» desde
+  # 01/12/2026; as de antes não têm etiqueta e o rodada.json do inventário decide (completa:true E erros:0). Até
+  # 01/12/2026 bastavam as etiquetas banco+arquivos+inventario e a rodada 20261201-142230, que terminou COM ERRO, era
+  # escolhida como «completa».
+  vr snapshots --json --tag foto > "$ESTADO/foto-snapshots.json" 2> "$ESTADO/restic.err" || return 1
+  python3 -I - "$ESTADO/foto-snapshots.json" > "$ESTADO/foto-rodadas.cru" <<'PY' || return 1
+import json, sys
+s = json.load(open(sys.argv[1])) or []; r = {}
+for x in s:
+    tags = x.get("tags") or []; rod = next((t[7:] for t in tags if t.startswith("rodada-")), None)
+    if not rod: continue
+    e = r.setdefault(rod, {"tipos": set(), "inv": "-", "invp": "-", "est": None})
+    e["tipos"].update(t for t in tags if t in ("banco", "arquivos", "inventario", "volumes", "imagem", "contas"))
+    if "inventario" in tags:
+        e["inv"] = x["short_id"]; e["invp"] = (x.get("paths") or ["-"])[0]
+        e["est"] = next((t for t in ("integra", "com-erro", "parcial") if t in tags), "?")
+for k in sorted(r):
+    e = r[k]; est = e["est"] or "sem-inventario"
+    if est == "integra" and not {"banco", "arquivos", "inventario"} <= e["tipos"]: est = "parcial"
+    print("\t".join([k, "sim" if est == "integra" else "nao", e["inv"], e["invp"], est]))
+PY
+  local r c inv invp e
+  : > "$ESTADO/foto-rodadas.tsv"
+  while IFS=$'\t' read -r r c inv invp e; do
+    if [ "$e" = "?" ]; then   # de antes da etiqueta: o rodada.json decide (um arquivo pequeno)
+      e=com-erro
+      vr dump "$inv" "$invp/rodada.json" 2>/dev/null | python3 -I -c 'import json,sys; j=json.load(sys.stdin); sys.exit(0 if j.get("completa") is True and int(j.get("erros", 1)) == 0 else 1)' && e=integra
+      c=$([ "$e" = integra ] && echo sim || echo nao)
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$c" "$inv" "$invp" "$e"
+  done < "$ESTADO/foto-rodadas.cru" > "$ESTADO/foto-rodadas.tsv"
+  rm -f "$ESTADO/foto-rodadas.cru"
+}
+fv_avisar_erros() { grep -q . "$FINV/erros.txt" 2>/dev/null && amarelo "a foto registrou: $(grep . "$FINV/erros.txt" | head -2 | tr '\n' ' ' | cut -c1-200)"; return 0; }
+fv_brasilia() { TZ=America/Sao_Paulo date -d "${1:0:4}-${1:4:2}-${1:6:2} ${1:9:2}:${1:11:2}:${1:13:2} UTC" '+%d/%m/%Y %H:%M'; }
+# --data AAAAMMDD é o DIA DE BRASÍLIA (como no atle-foto): o limite vira a hora UTC de 23:59:59 daquele dia em Brasília
+fv_limite() { [ "${1:-99999999}" = 99999999 ] && { echo 99999999; return; }; date -u -d "TZ=\"America/Sao_Paulo\" ${1:0:4}-${1:4:2}-${1:6:2} 23:59:59" +%Y%m%d-%H%M%S; }
+fv_escolher() { # → a rodada: a pedida com --foto (mesmo com erro, com AVISO), ou a mais nova completa e sem erro até --data
+  local q e
+  if [ -n "$FOTO_PEDIDA" ]; then
+    e=$(awk -F'\t' -v q="$FOTO_PEDIDA" '$1==q {print $5; f=1} END {exit !f}' "$ESTADO/foto-rodadas.tsv") || return 1
+    if [ "$e" != integra ]; then
+      amarelo "ATENÇÃO: a foto pedida ($FOTO_PEDIDA, $(fv_brasilia "$FOTO_PEDIDA") de Brasília) NÃO terminou bem ($e): pode faltar parte do que ela devia ter." >&2
+      amarelo "A mais nova sem erro é $(awk -F'\t' '$2=="sim" {r=$1} END {print r}' "$ESTADO/foto-rodadas.tsv"). Para usar essa: tire o --foto." >&2
+    fi
+    echo "$FOTO_PEDIDA"; return 0
+  fi
+  q=$(fv_limite "$DATA_ATE")
+  awk -F'\t' -v q="$q" '$2=="sim" && $1 <= q {r=$1} END {if (r) print r; else exit 1}' "$ESTADO/foto-rodadas.tsv"
+}
+etapa_fd() {
+  etapa_ini d "o Google Drive (só leitura) e a foto"
+  local dirs r inv invp tot need livre a v i b
+  if [ "${ATLE_VT_FOTO_REPO:-}" = "" ]; then
+    if [ ! -f "$RCLONE_CONF" ] || ! grep -q '^\[gdrive\]' "$RCLONE_CONF"; then rclone_conf_escrever drive.readonly; verde "rclone configurado: o Drive compartilhado dos backups, SÓ LEITURA"
+    else grep -q 'scope = drive.readonly' "$RCLONE_CONF" && verde "rclone já configurado, só leitura" || amarelo "rclone já configurado com leitura E gravação (alguém rodou o --ligar?)"; fi
+    dirs=$(rclone lsf --dirs-only "$REMOTO" 2> "$ESTADO/rclone.err")
+    echo "$dirs" | grep -qx 'foto/' || morrer "o Drive não mostrou ${REMOTO#*:}/foto: $(head -c 200 "$ESTADO/rclone.err"). Confira a chave do Google (ou use o caminho antigo: --pacotes)."
+  fi
+  instalar_restic || morrer "não consegui instalar o restic $RESTIC_VERSAO (internet? github.com?)"
+  if ! fv_rodadas; then
+    grep -qi 'wrong password' "$ESTADO/restic.err" && { rm -f "$SENHA"; morrer "a senha dos backups está ERRADA (a foto não abriu com ela). Rode de novo e digite a certa."; }
+    morrer "a foto não abriu: $(grep -v '^$' "$ESTADO/restic.err" | tail -1 | cut -c1-200). A internet está ok? Rode de novo."
+  fi
+  r=$(fv_escolher) || morrer "não há foto completa e sem erro ${FOTO_PEDIDA:+«$FOTO_PEDIDA» }até ${DATA_ATE/99999999/hoje} (dia de Brasília; atle-foto lista mostra as que existem)"
+  if [ -f "$ESTADO/foto-rodada" ] && [ "$(cat "$ESTADO/foto-rodada")" != "$r" ] && [ "$DE_NOVO" = 0 ]; then
+    morrer "esta volta começou com a foto $(cat "$ESTADO/foto-rodada") e agora a escolhida é $r. Para trocar de foto: --de-novo"
+  fi
+  echo "$r" > "$ESTADO/foto-rodada"
+  IFS=$'\t' read -r _ _ inv invp _ < <(awk -F'\t' -v r="$r" '$1==r' "$ESTADO/foto-rodadas.tsv")
+  # as mais novas que foram puladas por terem terminado com erro: avisa (nunca escolhe calada)
+  awk -F'\t' -v r="$r" '$1 > r && $2 != "sim" {print $1 "\t" $5}' "$ESTADO/foto-rodadas.tsv" | while IFS=$'\t' read -r x e; do
+    amarelo "a foto de $(fv_brasilia "$x") ($x) NÃO terminou bem ($e) e foi pulada: uso a anterior, sem erro"
+  done
+  rm -rf "$ESTADO/foto-inv-raiz"; mkdir -p "$ESTADO/foto-inv-raiz"
+  vr restore "$inv" --target "$ESTADO/foto-inv-raiz" > "$ESTADO/restic.out" 2>&1 || morrer "não li o inventário da foto $r"
+  rm -rf "$ESTADO/foto-inv"; mv "$ESTADO/foto-inv-raiz$invp" "$ESTADO/foto-inv"; rm -rf "$ESTADO/foto-inv-raiz"
+  fv_inv
+  [ -s "$FINV/manifesto.tsv" ] && [ -s "$FINV/docker-inspect.json" ] && [ -s "$FINV/projetos.tsv" ] || morrer "o inventário da foto $r veio incompleto"
+  verde "a foto: $(fv_brasilia "$r") de Brasília (rodada $r) · $(awk 'NR>1' "$FINV/manifesto.tsv" | wc -l) pedaços"
+  # (só quando há erro escrito: até 01/12/2026 o erros.txt saía com uma linha vazia em toda foto e o «-s» dava falso alarme)
+  fv_avisar_erros
+  [ -s "$FINV/versoes.txt" ] && [ -z "$IP_ANTIGO" ] && IP_ANTIGO=$(awk '/^ip: / {print $2}' "$FINV/versoes.txt")
+  a=$(fv_manifesto arquivos | cut -f3); v=$(fv_manifesto volumes | cut -f3); i=$(fv_manifesto imagem | awk -F'\t' '{s+=$3} END {print s+0}'); b=$(fv_manifesto banco | awk -F'\t' '{s+=$3} END {print s+0}')
+  tot=$(( ${a:-0} + ${v:-0} + i + b ))
+  # disco: arquivos + volumes (×2: a pasta de espera), imagens ×3 (o tar e as camadas abertas), bancos ×3 (o dump e o banco), +15 GB
+  need=$(( (${a:-0} + ${v:-0}*2 + i*3 + b*3) / 1000000000 + 15 ))
+  livre=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+  info "para baixar: $(mb "$tot") (arquivos $(mb "${a:-0}"), volumes $(mb "${v:-0}"), imagens $(mb "$i"), bancos $(mb "$b"))"
+  [ "$livre" -ge "$need" ] || morrer "disco livre ${livre} GB; a volta precisa de uns ${need} GB. Aumente o disco da VPS."
+  verde "disco: precisa de uns ${need} GB, tem ${livre} GB livres"
+  etapa_fim
+}
+# /etc: só o que é da Atle vai para o lugar; o resto é desta VPS nova (rede, discos, usuários do sistema, ssh)
+ETC_DA_ATLE="fail2ban systemd/journald.conf.d logrotate.d sysctl.d security/limits.d docker"
+fv_usuarios() { # os usuários de serviço da produção com o MESMO número (os arquivos voltam com o dono certo)
+  local n x g gid u uid home sh
+  while IFS=: read -r g x gid _; do [ -n "$g" ] && ! getent group "$g" >/dev/null && ! getent group "$gid" >/dev/null && groupadd -g "$gid" "$g"; done < "$FINV/grupos.txt"
+  while IFS=: read -r u x uid gid _ home sh; do
+    [ -n "$u" ] && [ "$u" != nobody ] || continue
+    getent passwd "$u" >/dev/null && continue
+    getent passwd "$uid" >/dev/null && { amarelo "o número $uid do usuário $u já é de outro aqui"; continue; }
+    useradd --uid "$uid" --gid "$gid" --no-create-home --home-dir "$home" --shell /usr/sbin/nologin "$u" 2>/dev/null && n=$((${n:-0}+1))
+  done < "$FINV/usuarios.txt"
+  [ "${n:-0}" -gt 0 ] && info "$n usuário(s) de serviço criados com o mesmo número da produção"
+  return 0
+}
+etapa_fe() {
+  etapa_ini e "os arquivos da máquina (da foto)"
+  local s sv p f n
+  if ! feito fe; then
+    fv_usuarios
+    s=$(fv_snap_de arquivos); [ -n "$s" ] || morrer "a foto não tem a parte «arquivos»"
+    [ -f /root/.ssh/authorized_keys ] && cp -p /root/.ssh/authorized_keys "$ESTADO/authorized_keys.da-vps-nova"
+    info "baixando e pondo no lugar /opt /root /var/lib/atle /usr/local /home /srv /var/backups (uns minutos)…"
+    local -a inc=(); for p in /opt /root /var/lib/atle /usr/local /home /srv /var/backups /var/spool/cron; do inc+=(--include "$p"); done
+    # (o próprio restic, que está rodando, não é escrito por cima: o Linux recusaria — «text file busy»)
+    "${PESADO[@]}" vr restore "$s" --target "$(R /)" "${inc[@]}" --exclude /usr/local/bin/restic > "$ESTADO/restic.out" 2>&1 \
+      || morrer "a foto dos arquivos não desceu inteira: $(grep -iE 'error|fatal' "$ESTADO/restic.out" | tail -1 | cut -c1-200). Rode de novo: ele continua."
+    verde "arquivos no lugar: $(grep -oE 'Restored [0-9]+ / [0-9]+ files/dirs \([^)]*\)' "$ESTADO/restic.out" | tail -1)"
+    # o que é desta VPS e não da produção: as chaves de quem entra (somadas) e o Drive SÓ LEITURA
+    cat "$ESTADO/authorized_keys.da-vps-nova" /root/.ssh/authorized_keys 2>/dev/null | awk 'NF && !v[$0]++' > /root/.ssh/authorized_keys.novo \
+      && chmod 600 /root/.ssh/authorized_keys.novo && mv -f /root/.ssh/authorized_keys.novo /root/.ssh/authorized_keys
+    [ -z "${ATLE_VT_FOTO_REPO:-}" ] && rclone_conf_escrever drive.readonly && info "rclone de volta a SÓ LEITURA (o da produção grava no Drive)"
+    # /etc: numa pasta de espera; só o que é da Atle vai para o lugar
+    rm -rf "$ESTADO/foto-etc"; mkdir -p "$ESTADO/foto-etc"
+    vr restore "$s" --target "$ESTADO/foto-etc" --include /etc > "$ESTADO/restic.out" 2>&1 || morrer "o /etc da foto não desceu"
+    for p in $ETC_DA_ATLE; do [ -e "$ESTADO/foto-etc/etc/$p" ] && { mkdir -p "/etc/$(dirname "$p")"; rsync -a "$ESTADO/foto-etc/etc/$p" "/etc/$(dirname "$p")/"; }; done
+    mkdir -p "$ESTADO/agendamentos/cron.d" "$ESTADO/agendamentos/systemd" /root/volta-netplan-antigo
+    rsync -a "$ESTADO/foto-etc/etc/cron.d/" "$ESTADO/agendamentos/cron.d/" 2>/dev/null
+    find "$ESTADO/foto-etc/etc/systemd/system" -maxdepth 1 -type f \( -name '*.service' -o -name '*.timer' -o -name '*.path' \) -exec cp -p {} "$ESTADO/agendamentos/systemd/" \; 2>/dev/null
+    rsync -a "$ESTADO/foto-etc/etc/netplan/" /root/volta-netplan-antigo/ 2>/dev/null
+    # (fora de /root/volta-foto, que a conferência diária limpa depois de 7 dias: este fica para sempre)
+    rm -rf /root/volta-etc-da-producao; mv "$ESTADO/foto-etc/etc" /root/volta-etc-da-producao; touch /root/volta-etc-da-producao
+    info "/etc: no lugar só $ETC_DA_ATLE; o /etc inteiro da produção ficou em /root/volta-etc-da-producao (para consulta; não sai sozinho)"
+    # o crontab do root (se houver) passa pelo mesmo desligamento da etapa h
+    for f in /var/spool/cron/crontabs/*; do [ -s "$f" ] && { cron_desligar "$f" "crontab-$(basename "$f")" > "$f.tmp" && cat "$f.tmp" > "$f"; rm -f "$f.tmp"; }; done
+    # os volumes descem para a espera (cada projeto pega os seus na etapa g)
+    sv=$(fv_snap_de volumes)
+    if [ -n "$sv" ]; then
+      rm -rf "$ESTADO/foto-volumes"; mkdir -p "$ESTADO/foto-volumes"
+      "${PESADO[@]}" vr restore "$sv" --target "$ESTADO/foto-volumes" > "$ESTADO/restic.out" 2>&1 || morrer "os volumes da foto não desceram"
+      verde "volumes na espera: $(ls "$ESTADO/foto-volumes/var/lib/docker/volumes" | wc -l)"
+    fi
+    marcar fe
+  fi
+  [ -f "$CATALOGO" ] || morrer "o catálogo não veio na foto ($CATALOGO)"
+  ( umask 022; mkdir -p /var/log/atle/cron /var/log/atle/atualizar /var/log/atle/foto /var/lock/atle /var/lib/atle/backups )
+  [ -d /opt/cenr/rematricula ] && find /opt/cenr/rematricula -nouser -exec chown cenr:cenr {} + 2>/dev/null
+  verde "no lugar: /opt (código, .env, compose, segredos), /root (chaves de deploy, memória), /var/lib/atle, /usr/local"
+  etapa_fim
+}
+# As imagens da foto vêm pelo «docker load». A retenção das imagens é MENOR que a do resto (48 h + 7 diárias + 4
+# semanais): numa foto mais velha a imagem pode já não estar no repositório. PLANO B, imagem por imagem:
+#   · de fora (caddy, postgres, mariadb, redis, minio, n8n…): «docker pull» pelo DIGEST que o inventário guardou
+#     (docker-images-digests.txt) — a mesma versão, byte a byte;
+#   · da Atle (atle/*): construída do CÓDIGO DA PRÓPRIA FOTO (os arquivos já voltaram na etapa e), com a mesma receita
+#     do --pacotes (RECEITAS, ou o «build:» do compose do serviço).
+# Só para se os DOIS caminhos falharem, e diz qual imagem e por quê. (Até 01/12/2026: «imagens não carregaram» e fim.)
+fv_digest_de() { # imagem:etiqueta → repo@sha256:… (do inventário da foto) ou nada
+  local r=$1; [[ "${r##*/}" == *:* ]] || r="$r:latest"
+  awk -F'\t' -v r="$r" '$1==r && $2 ~ /^sha256:/ {split(r, a, ":"); n=r; sub(/:[^:\/]*$/, "", n); print n "@" $2; exit}' "$FINV/docker-images-digests.txt" 2>/dev/null
+}
+fv_construir_imagem() { # imagem contêineres → 0 se construiu (a receita do --pacotes; o código já está no lugar)
+  local ref=$1 cs=$2 rec ctx dfile c P svc
+  rec=$(echo "$RECEITAS" | awk -F'|' -v i="$ref" '$5==i {print; exit}')
+  if [ -n "$rec" ]; then
+    IFS='|' read -r _ _ ctx dfile _ <<< "$rec"
+    [ -f "$ctx/$dfile" ] || { FV_IMG_MOTIVO="falta $ctx/$dfile na foto"; return 1; }
+    "${PESADO[@]}" docker build -t "$ref" -f "$ctx/$dfile" "$ctx" >> "$LOG_DOCKER" 2>&1 || { FV_IMG_MOTIVO="o docker build de $ctx falhou (veja $LOG_DOCKER)"; return 1; }
+    return 0
+  fi
+  # sem receita: o serviço do compose que usa a imagem e tem «build:» (ex.: avalia-frontend, dominio-ponte)
+  for c in ${cs//,/ }; do
+    P=$(awk -F'\t' -v c="$c" '{n=split($5, a, ","); for (i=1;i<=n;i++) if (a[i]==c) {print $1; exit}}' "$FINV/projetos.tsv")
+    [ -n "$P" ] && fv_dc_de "$P" || continue
+    svc=$(python3 -I -c 'import json,sys; print(next((((x.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service","") for x in json.load(open(sys.argv[1])) if x["Name"].lstrip("/")==sys.argv[2]), ""))' "$FINV/docker-inspect.json" "$c")
+    [ -n "$svc" ] || continue
+    "${PESADO[@]}" docker compose "${DC_ARGS[@]}" build "$svc" >> "$LOG_DOCKER" 2>&1 && docker image inspect "$ref" >/dev/null 2>&1 && return 0
+    FV_IMG_MOTIVO="o build do serviço $svc ($P) falhou (veja $LOG_DOCKER)"; return 1
+  done
+  FV_IMG_MOTIVO="não achei receita (RECEITAS) nem serviço com build: no compose"; return 1
+}
+fv_carregar_imagens() {
+  local ref id nome cs s n=0 pb=0 dg ruins="" porque=""
+  while IFS=$'\t' read -r -u 3 ref id nome cs; do
+    [ -n "$ref" ] || continue
+    if ! docker image inspect "$id" >/dev/null 2>&1; then
+      s=$(fv_snap_de "$nome")
+      [ -n "$s" ] && vr dump "$s" "/$nome" 2>> "$ESTADO/restic.err" | "${PESADO[@]}" docker load >> "$LOG_DOCKER" 2>&1
+      if ! docker image inspect "$id" >/dev/null 2>&1; then
+        # PLANO B: a imagem não está mais na foto (retenção) ou não carregou
+        FV_IMG_MOTIVO=""
+        if [ "${ref#atle/}" != "$ref" ]; then
+          info "a imagem $ref não está mais na foto: construindo do código da própria foto…"
+          if fv_construir_imagem "$ref" "$cs"; then pb=$((pb+1)); amarelo "$ref construída do código da foto (o id muda; o código é o mesmo)"; n=$((n+1)); continue; fi
+          ruins="$ruins $ref"; porque="$porque $ref: nem na foto nem construída ($FV_IMG_MOTIVO);"; continue
+        fi
+        dg=$(fv_digest_de "$ref")
+        if [ -n "$dg" ] && docker pull -q "$dg" >> "$LOG_DOCKER" 2>&1; then
+          docker tag "$dg" "$ref" >/dev/null 2>&1; pb=$((pb+1)); n=$((n+1))
+          info "$ref: baixada pelo digest da foto ($dg)"; continue
+        fi
+        ruins="$ruins $ref"; porque="$porque $ref: nem na foto nem no registro ($([ -n "$dg" ] && echo "o pull de $dg falhou" || echo "o inventário não tem o digest"));"; continue
+      fi
+    fi
+    [ "$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)" = "$id" ] || docker tag "$id" "$ref" >/dev/null 2>&1
+    n=$((n+1))
+  done 3< "$FINV/imagens.tsv"
+  [ -z "$ruins" ] || morrer "estas imagens não voltaram:$ruins —$porque (veja $LOG_DOCKER)"
+  verde "imagens: $n no lugar ($((n-pb)) da foto pelo docker load, conferidas pelo id$([ "$pb" -gt 0 ] && echo "; $pb pelo plano B: digest do registro ou construída do código da foto"))"
+}
+fv_volumes_do_projeto() { # projeto → os volumes «entra» de contêineres dele
+  local cs; cs=$(awk -F'\t' -v p="$1" '$1==p {print $5}' "$FINV/projetos.tsv")
+  awk -F'\t' -v cs=",$cs," '$1=="entra" { n=split($3, a, ","); for (i=1;i<=n;i++) if (index(cs, "," a[i] ",")) { print $2; break } }' "$FINV/volumes.tsv"
+}
+fv_por_volumes() { # projeto → copia cada volume da espera para o volume criado pelo compose (só se vazio) e confere
+  local v mp a txt="" r=0
+  for v in $(fv_volumes_do_projeto "$1"); do
+    [ -d "$ESTADO/foto-volumes/var/lib/docker/volumes/$v/_data" ] || { amarelo "o volume $v não estava na foto"; continue; }
+    mp=$(docker volume inspect -f '{{.Mountpoint}}' "$v" 2>/dev/null) || { docker volume create "$v" >/dev/null; mp=$(docker volume inspect -f '{{.Mountpoint}}' "$v"); }
+    if [ -z "$(ls -A "$mp" 2>/dev/null)" ] || feito "fv.vol.$v"; then
+      cp -a "$ESTADO/foto-volumes/var/lib/docker/volumes/$v/_data/." "$mp/" || { r=1; txt="$txt$v: não copiou; "; continue; }
+      marcar "fv.vol.$v"
+    fi
+    a=$(conferir_copia "$ESTADO/foto-volumes/var/lib/docker/volumes/$v/_data" "$mp"); rca=$?
+    case $rca in 0) ;; 2) [ "$r" = 0 ] && r=2; a="🟡 $a" ;; *) r=1 ;; esac
+    txt="$txt$v: $a; "
+  done
+  FV_VOL_TXT=${txt%; }; return $r   # 0 = iguais; 2 = algum sem nada para conferir (amarelo); 1 = diferente
+}
+# os bancos de um servidor: contas/papéis primeiro, cada banco num banco vazio, sha256 e contagens conferidos, GRANTs de novo
+fv_voltar_servidor() { # servidor-na-foto contêiner-destino motor → 0 se todos voltaram
+  local sf=$1 c=$2 mot=$3 tipo nome bytes sha snap b f n a cont ruins=0 cs
+  mkdir -p "$ESTADO/foto-bancos"
+  f="$ESTADO/foto-contas-$sf.sql"
+  if [ "$mot" = postgres ]; then cs=$(fv_snap_de "bancos/$sf/_globais.sql"); else cs=$(fv_snap_de "bancos/$sf/_contas.sql"); fi
+  if [ -n "$cs" ]; then
+    vr dump "$cs" "/bancos/$sf/$([ "$mot" = postgres ] && echo _globais || echo _contas).sql" > "$f" 2>> "$ESTADO/restic.err"
+    if [ "$mot" = postgres ]; then pg "$c" postgres -v ON_ERROR_STOP=0 < "$f" > "$ESTADO/contas.saida" 2>&1; info "$sf: papéis do Postgres da foto ($(grep -c '^CREATE ROLE' "$f"), com o hash das senhas)"
+    else my "$c" --force < "$f" > "$ESTADO/contas.saida" 2>&1; info "$sf: contas da foto ($(grep -c '^CREATE USER' "$f") usuários, com o hash das senhas)"; fi
+  else amarelo "$sf: a foto não trouxe as contas (uso as dos .env pela reserva)"; fi
+  while IFS=$'\t' read -r -u 3 tipo nome bytes sha snap _; do
+    # só os BANCOS do servidor: o _globais.sql/_contas.sql (tipo «contas») já entrou acima; carregá-lo de novo como banco
+    # parava no «role … already exists» e a volta do servidor saía vermelha (achado pela bateria em 01/12/2026)
+    [ "$tipo" = banco ] || continue
+    case "$nome" in "bancos/$sf/"*) ;; *) continue ;; esac
+    b=$(basename "$nome" .sql)
+    if feito "fv.banco.$sf.$b"; then continue; fi
+    t1=$(date +%s)
+    vr dump "$snap" "/$nome" > "$ESTADO/banco.sql" 2>> "$ESTADO/restic.err" || { echo "vermelho|não baixou" > "$ESTADO/foto-bancos/$sf.$b"; ruins=$((ruins+1)); continue; }
+    [ "$(sha256sum "$ESTADO/banco.sql" | cut -d' ' -f1)" = "$sha" ] || { echo "vermelho|o sha256 não bate com o da foto" > "$ESTADO/foto-bancos/$sf.$b"; vermelho "$sf/$b: o sha256 não bate"; ruins=$((ruins+1)); continue; }
+    if [ "$mot" = postgres ]; then
+      if [ "$b" != postgres ] && [ "$(pg "$c" postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$b'")" = 1 ]; then
+        n=$(pg "$c" "$b" -tAc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")
+        if [ "${n:-0}" -gt 0 ] && ! feito "fv.comecou.$sf.$b"; then vermelho "$sf/$b já tem $n tabelas e não fui eu que comecei: não mexo"; echo "vermelho|já tinha tabelas" > "$ESTADO/foto-bancos/$sf.$b"; ruins=$((ruins+1)); continue; fi
+        pg "$c" postgres -c "DROP DATABASE \"$b\" WITH (FORCE)" >/dev/null || { ruins=$((ruins+1)); continue; }   # vazio (o 01-apps.sh cria) ou começado por esta volta
+      fi
+      marcar "fv.comecou.$sf.$b"
+      "${PESADO[@]}" docker exec -i "$c" psql -X -q -v ON_ERROR_STOP=1 -U "$(pg_super "$c")" -d postgres < "$ESTADO/banco.sql" > "$ESTADO/carga.saida" 2>&1 \
+        || { vermelho "$sf/$b: a carga parou: $(grep -m2 -E 'ERROR|FATAL' "$ESTADO/carga.saida" | tr '\n' ' ' | cut -c1-240)"; echo "vermelho|a carga parou" > "$ESTADO/foto-bancos/$sf.$b"; ruins=$((ruins+1)); continue; }
+      contar_pg "$c" "$b" > "$ESTADO/contagens.voltou"
+    else
+      n=$(printf "SELECT count(*) FROM information_schema.tables WHERE table_schema='%s'\n" "$b" | my "$c" -N -B)
+      if [ "${n:-0}" -gt 0 ]; then
+        feito "fv.comecou.$sf.$b" || { vermelho "$sf/$b já tem $n tabelas e não fui eu que comecei: não mexo"; echo "vermelho|já tinha tabelas" > "$ESTADO/foto-bancos/$sf.$b"; ruins=$((ruins+1)); continue; }
+        printf 'DROP DATABASE `%s`;\n' "$b" | my "$c" || { ruins=$((ruins+1)); continue; }
+      fi
+      marcar "fv.comecou.$sf.$b"
+      ( export MYSQL_PWD; MYSQL_PWD=$(mysql_root "$c"); "${PESADO[@]}" docker exec -i -e MYSQL_PWD "$c" mysql -uroot --default-character-set=utf8mb4 < "$ESTADO/banco.sql" ) > "$ESTADO/carga.saida" 2>&1 \
+        || { vermelho "$sf/$b: a carga parou: $(grep -m2 ERROR "$ESTADO/carga.saida" | cut -c1-240)"; echo "vermelho|a carga parou" > "$ESTADO/foto-bancos/$sf.$b"; ruins=$((ruins+1)); continue; }
+      contar_mysql "$c" "$b" > "$ESTADO/contagens.voltou"
+    fi
+    cont="$FINV/contagens/$sf/$b.contagens"
+    if a=$(conferir_contagens "$cont" "$ESTADO/contagens.voltou"); then
+      echo "verde|$a" > "$ESTADO/foto-bancos/$sf.$b"; marcar "fv.banco.$sf.$b"; verde "$sf/$b: $a ($(mb "$bytes"), $(( $(date +%s) - t1 ))s)"
+    else echo "vermelho|$a" > "$ESTADO/foto-bancos/$sf.$b"; vermelho "$sf/$b voltou diferente: $a"; ruins=$((ruins+1)); fi
+  done 3< "$FINV/manifesto.tsv"
+  rm -f "$ESTADO/banco.sql"
+  # os GRANTs de tabela só pegam depois de as tabelas existirem: as contas de novo
+  if [ -s "$f" ] && [ "$mot" != postgres ]; then my "$c" --force < "$f" > "$ESTADO/contas.saida" 2>&1; printf 'FLUSH PRIVILEGES;\n' | my "$c"; fi
+  rm -f "$f"
+  return $((ruins > 0))
+}
+fv_dc_de() { # projeto → DC_P/DC_DIR/DC_ARGS (a pasta, os arquivos e o ambiente como na produção)
+  local l arqs envs f
+  l=$(awk -F'\t' -v p="$1" '$1==p' "$FINV/projetos.tsv"); [ -n "$l" ] || return 1
+  IFS=$'\t' read -r DC_P DC_DIR arqs envs _ <<< "$l"
+  DC_ARGS=(-p "$DC_P" --project-directory "$DC_DIR")
+  for f in ${arqs//,/ }; do DC_ARGS+=(-f "$f"); done
+  [ "$envs" != "-" ] && for f in ${envs//,/ }; do [ -f "$f" ] && DC_ARGS+=(--env-file "$f"); done
+  return 0
+}
+fv_servidores_do_projeto() { # projeto → «contêiner \t motor» dos servidores de banco dele
+  local cs; cs=$(awk -F'\t' -v p="$1" '$1==p {print $5}' "$FINV/projetos.tsv")
+  awk -F'\t' -v cs=",$cs," 'index(cs, "," $1 ",")' "$FINV/servidores.tsv"
+}
+etapa_ff() {
+  etapa_ini f "a infraestrutura e as imagens (da foto)"
+  local faixa porta s mot
+  feito ff.imagens || { fv_carregar_imagens; marcar ff.imagens; }
+  if ! docker network inspect atle-network >/dev/null 2>&1; then
+    IFS=$'\t' read -r faixa porta < <(inv rede atle-network)
+    if [ -n "${faixa:-}" ]; then docker network create --driver bridge --subnet "$faixa" --gateway "$porta" atle-network >/dev/null || morrer "não criei a rede atle-network"
+    else docker network create atle-network >/dev/null || morrer "não criei a rede atle-network"; fi
+  fi
+  verde "rede atle-network $(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' atle-network) — a mesma da produção"
+  docker volume inspect atle-infra_pg_data >/dev/null 2>&1 || pg_apps_legiveis
+  [ "$TESTE" = 1 ] && caddy_certificado_interno /opt/atle/infra/caddy/Caddyfile
+  fv_dc_de atle-infra || morrer "o inventário da foto não tem o projeto atle-infra"
+  dc up --no-start --no-build >> "$LOG_DOCKER" 2>&1 || morrer "a infraestrutura não foi criada. Veja $LOG_DOCKER"
+  fv_por_volumes atle-infra; case $? in 0) verde "volumes da infra no lugar e conferidos (Caddy com os certificados, MinIO, Redis, SSL do Postgres)" ;;
+    2) amarelo "volumes da infra no lugar; algum sem nada para conferir: $FV_VOL_TXT" ;; *) morrer "volumes da infra: $FV_VOL_TXT" ;; esac
+  dc up -d --no-build >> "$LOG_DOCKER" 2>&1 || morrer "a infraestrutura não subiu. Veja $LOG_DOCKER"
+  for s in $(awk -F'\t' '$1=="atle-infra" {print $5}' "$FINV/projetos.tsv" | tr ',' ' '); do
+    [ "$s" = atle-caddy ] && continue
+    esperar_saudavel "$s" 240 && verde "$s saudável" || morrer "$s não ficou saudável em 4 minutos (docker logs $s)"
+  done
+  [ "$(docker inspect -f '{{.State.Status}}' atle-caddy 2>/dev/null)" = running ] && verde "atle-caddy rodando (com os certificados da foto)" || amarelo "o atle-caddy não ficou rodando (docker logs atle-caddy)"
+  [ "$TESTE" = 1 ] && isolar_teste
+  while IFS=$'\t' read -r -u 3 s mot; do
+    feito "ff.banco.$s" && continue
+    info "os bancos do $s…"
+    fv_voltar_servidor "$s" "$s" "$mot" && marcar "ff.banco.$s" || amarelo "$s: algum banco não voltou (o quadro diz qual; rode de novo para tentar só ele)"
+  done 3< <(fv_servidores_do_projeto atle-infra)
+  etapa_fim
+}
+fv_quadro_banco() { # chave → o item 1 do quadro (o banco do catálogo)
+  local k=$1 srv b c t
+  srv=$(cat_campo "$k" 3); b=$(cat_campo "$k" 5)
+  [ "$b" = "-" ] && { quadro "$k" banco cinza "não tem banco"; return; }
+  if [ -f "$ESTADO/foto-bancos/$srv.$b" ]; then IFS='|' read -r c t < "$ESTADO/foto-bancos/$srv.$b"; quadro "$k" banco "$c" "$b: $t"
+  else quadro "$k" banco vermelho "$b: não está na foto (ou ainda não voltou)"; fi
+}
+fv_projeto() { # projeto [chaves…] → 0 se subiu e ficou saudável
+  local P=$1 c svc mot ruins="" s k cs; shift
+  fv_dc_de "$P" || return 1
+  titulo "$P"
+  dc config -q >> "$LOG_DOCKER" 2>&1 || { vermelho "o docker-compose de $P não confere (veja $LOG_DOCKER)"; return 1; }
+  dc up --no-start --no-build >> "$LOG_DOCKER" 2>&1 || { vermelho "o compose não criou os contêineres de $P (falta imagem?)"; return 1; }
+  fv_por_volumes "$P"; local rv=$? txt=$FV_VOL_TXT
+  while IFS=$'\t' read -r -u 3 s mot; do
+    svc=$(inv projeto "$s" | cut -f5)
+    dc up -d --no-build "$svc" >> "$LOG_DOCKER" 2>&1 && esperar_saudavel "$s" 300 || { vermelho "o banco $s não ficou saudável"; return 1; }
+    feito "fg.banco.$s" || { fv_voltar_servidor "$s" "$s" "$mot" && marcar "fg.banco.$s"; }
+  done 3< <(fv_servidores_do_projeto "$P")
+  for k in "$@"; do fv_quadro_banco "$k"; done
+  if [ -z "$(awk -F'\t' -v p="$P" '$1==p {print $5}' "$FINV/projetos.tsv" | tr ',' '\n' | grep -vxF -f <(cut -f1 "$FINV/servidores.tsv"))" ]; then
+    for k in "$@"; do quadro "$k" saude cinza "só banco ($P)"; quadro "$k" arquivos cinza "não tem arquivos"; done
+    verde "$P: só banco, de pé"; return 0
+  fi
+  dc up -d --no-build >> "$LOG_DOCKER" 2>&1 || { vermelho "$P não subiu (veja $LOG_DOCKER)"; for k in "$@"; do quadro "$k" saude vermelho "não subiu"; done; return 1; }
+  cs=$(awk -F'\t' -v p="$P" '$1==p {print $5}' "$FINV/projetos.tsv")
+  for c in ${cs//,/ }; do esperar_saudavel "$c" 300 || ruins="$ruins $c"; done
+  for k in "$@"; do
+    [ -n "$ruins" ] && { quadro "$k" saude vermelho "não ficou saudável:$ruins"; continue; }
+    saude_de "$k" && quadro "$k" saude verde "$(echo "${cs//,/ }" | wc -w) contêiner(es) de pé e saudáveis; a saúde do atualizar.sh respondeu" \
+                  || quadro "$k" saude vermelho "subiu, mas a checagem de saúde não respondeu"
+    if [ -n "$txt" ]; then quadro "$k" arquivos "$(case $rv in 0) echo verde ;; 2) echo amarelo ;; *) echo vermelho ;; esac)" "$txt"
+    else quadro "$k" arquivos cinza "sem volume de arquivos (as pastas de dados vieram com /opt)"; fi
+  done
+  [ -z "$ruins" ] && verde "$P NO AR e saudável" || { vermelho "$P: não ficou saudável:$ruins"; return 1; }
+}
+etapa_fg() {
+  etapa_ini g "os sistemas, um projeto por vez (da foto)"
+  mkdir -p "$ESTADO/sistemas"
+  local k P lista n=0 ruins=0 feitos=" atle-infra " chs
+  # cada chave do catálogo → o projeto dela; os projetos na ordem das chaves, e depois os que nenhuma chave cita
+  lista=""
+  for k in $(ordem_das_chaves); do
+    P=$(projeto_de "$k" | cut -f1); [ -n "$P" ] || { quadro "$k" saude vermelho "o inventário não diz o projeto"; continue; }
+    [[ " $lista " == *" $P "* ]] || lista="$lista $P"
+  done
+  for P in $(cut -f1 "$FINV/projetos.tsv"); do [[ " $lista $feitos " == *" $P "* ]] || lista="$lista $P"; done
+  [ -n "$SO" ] && { lista=$(projeto_de "$SO" | cut -f1); [ -n "$lista" ] || morrer "$SO não tem projeto no inventário"; }
+  # as chaves dos servidores da infra (admin, people, go…) já têm o banco: o quadro delas sai junto com o projeto
+  for P in $lista; do
+    [ "$P" = atle-infra ] && continue
+    n=$((n+1))
+    chs=""; for k in $(ordem_das_chaves); do [ "$(projeto_de "$k" | cut -f1)" = "$P" ] && chs="$chs $k"; done
+    if [ -z "$SO" ] && grep -q '^verde' "$ESTADO/sistemas/$P" 2>/dev/null; then verde "$P já tinha voltado"; continue; fi
+    T0P=$(date +%s)
+    if fv_projeto "$P" $chs; then echo "verde|$(dur $(( $(date +%s) - T0P )))|" > "$ESTADO/sistemas/$P"
+    else echo "vermelho|não voltou|atle-volta-total --so ${chs%% *}" > "$ESTADO/sistemas/$P"; ruins=$((ruins+1)); fi
+    for k in $chs; do cp "$ESTADO/sistemas/$P" "$ESTADO/sistemas/$k"; done
+  done
+  # as chaves cujo banco mora num servidor da infra e que não têm projeto próprio rodando
+  for k in $(ordem_das_chaves); do [ -f "$ESTADO/quadro/$k.tsv" ] && grep -q '^banco' "$ESTADO/quadro/$k.tsv" || fv_quadro_banco "$k"; done
+  [ "$ruins" = 0 ] && verde "todos os $n projetos voltaram" || vermelho "$ruins de $n projeto(s) em vermelho (o resumo diz o comando de cada um)"
+  etapa_fim "$ruins"
+}
+# --plano da foto: só lê (o repositório e o inventário da foto escolhida)
+plano_foto() {
+  ESTADO=$(mktemp -d /tmp/atle-volta-plano.XXXXXX); trap 'rm -rf "$ESTADO"' EXIT
+  fv_rodadas || { echo "🔴 a foto não abriu: $(tail -1 "$ESTADO/restic.err")"; exit 1; }
+  local r inv invp
+  r=$(fv_escolher) || { echo "🔴 não há foto completa e sem erro até ${DATA_ATE/99999999/hoje} (dia de Brasília)"; exit 1; }
+  IFS=$'\t' read -r _ _ inv invp _ < <(awk -F'\t' -v r="$r" '$1==r' "$ESTADO/foto-rodadas.tsv")
+  vr restore "$inv" --target "$ESTADO/i" >/dev/null 2>&1 && mv "$ESTADO/i$invp" "$ESTADO/foto-inv" || { echo "🔴 não li o inventário"; exit 1; }
+  fv_inv
+  echo "PLANO DA VOLTA PELA FOTO — rodada $r ($(fv_brasilia "$r") de Brasília) · $(awk -F'\t' '$2=="sim"' "$ESTADO/foto-rodadas.tsv" | wc -l) fotos completas e sem erro no repositório"
+  awk -F'\t' 'NR>1 {n[$1]++; b[$1]+=$3} END {for (t in n) printf "  %-11s %4d pedaço(s)  %10.1f MB\n", t, n[t], b[t]/1e6}' "$FINV/manifesto.tsv" | sort
+  echo "  projetos que sobem (nesta ordem: a infra, depois a ordem do catálogo):"
+  cut -f1,5 "$FINV/projetos.tsv" | sed 's/^/    /'
+  echo "  volumes que voltam: $(awk -F'\t' '$1=="entra"' "$FINV/volumes.tsv" | wc -l) · imagens: $(grep -c . "$FINV/imagens.tsv") · bancos: $(fv_manifesto banco | wc -l)"
+  exit 0
+}
+
+# ═══════════════════════════════ começo ═══════════════════════════════════════════════════════════════════════════════
+MODO=foto; FOTO_PEDIDA=""
+TESTE=0; SO=""; DATA_ATE=99999999; ATE_ETAPA=i; SO_PLANO=0; DE_NOVO=0; LIGAR=0; SO_QUADRO=0
+RODADA=$(date +%Y%m%d-%H%M%S)
+carregar_privado || true   # na produção: o volta-privado.json ao lado; na VPS nova: o que a etapa c abriu (ou ainda nada)
+[ "${ATLE_VT_BIBLIOTECA:-0}" = 1 ] && return 0 2>/dev/null   # a bateria usa as peças sem rodar nada
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --teste) TESTE=1 ;;
+    --so) SO=${2:-}; shift; [[ "$SO" =~ ^[a-z0-9-]{1,32}$ ]] || { echo "uso: --so <chave do catálogo>"; exit 2; } ;;
+    --data) DATA_ATE=${2:-}; DATA_ATE=${DATA_ATE//-/}; shift   # (aceita AAAA-MM-DD: os traços saem)
+            [[ "$DATA_ATE" =~ ^20[0-9]{6}$ ]] || { echo "uso: --data AAAAMMDD (ou AAAA-MM-DD), o dia de Brasília"; exit 2; }
+            [ "$(date -d "${DATA_ATE:0:4}-${DATA_ATE:4:2}-${DATA_ATE:6:2}" +%Y%m%d 2>/dev/null)" = "$DATA_ATE" ] || { echo "--data $DATA_ATE: essa data não existe"; exit 2; } ;;
+    --ate-etapa) ATE_ETAPA=${2:-}; shift; [[ "$ATE_ETAPA" =~ ^[a-i]$ ]] || { echo "uso: --ate-etapa <a…i>"; exit 2; } ;;
+    --plano) SO_PLANO=1 ;;
+    --pacotes) MODO=pacotes ;;
+    --foto) FOTO_PEDIDA=${2:-}; shift; [[ "$FOTO_PEDIDA" =~ ^20[0-9]{6}-[0-9]{6}$ ]] || { echo "uso: --foto AAAAMMDD-HHMMSS (veja: atle-foto lista)"; exit 2; } ;;
+    --de-novo) DE_NOVO=1 ;;
+    --ligar) LIGAR=1 ;;
+    --quadro) SO_QUADRO=1 ;;
+    --versao) echo "atle-volta-total $VT_VERSAO"; exit 0 ;;
+    -h|--ajuda|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "opção desconhecida: $1 (veja: atle-volta-total --ajuda)"; exit 2 ;;
+  esac
+  shift
+done
+
+[ "$SO_PLANO" = 1 ] && [ "$MODO" = foto ] && plano_foto
+if [ "$SO_PLANO" = 1 ]; then     # só leitura: o plano, com o catálogo e o inventário daqui (o estado vai numa pasta temporária)
+  ESTADO=$(mktemp -d /tmp/atle-volta-plano.XXXXXX); trap 'rm -rf "$ESTADO"' EXIT
+  [ -f "$CATALOGO" ] && [ -f "$INV/docker-inspect.json" ] || { echo "o --plano precisa do catálogo ($CATALOGO) e do inventário ($INV)"; exit 2; }
+  echo "PLANO DA VOLTA — foto até ${DATA_ATE/99999999/hoje} · catálogo $CATALOGO"
+  P=$(plano servidor cofre $(ordem_das_chaves)) || { echo "🔴 não consegui listar o Drive"; exit 1; }
+  printf '%s\n' "$P" | awk -F'\t' '$1=="servidor"||$1=="cofre" {printf "  0. %-14s %-9s %-62s %s\n", $1, $2, $3, $4}'
+  i=0
+  for k in $(ordem_das_chaves); do
+    i=$((i+1))
+    l=$(projeto_de "$k" | cut -f1,3 | tr "\t" " "); rec=$(echo "$RECEITAS" | awk -F'|' -v k="$k" '$1==k {print $5" de "$3}')
+    printf '%3d. %-18s banco %s (%s, %s) · projeto %s · imagem %s · arquivos %s\n' "$i" "$k" "$(cat_campo "$k" 5)" "$(cat_campo "$k" 4)" "$(cat_campo "$k" 3)" \
+      "${l:-?}" "${rec:-do compose}" "$(cat_campo "$k" 8)"
+    printf '%s\n' "$P" | awk -F'\t' -v k="$k" '$1==k {printf "       %-9s %s  (%s bytes)\n", $2, $3, $4}'
+  done
+  printf '%s\n' "$P" | awk -F'\t' '{t+=$4; if ($2=="banco") b+=$4} END {printf "TOTAL a baixar: %.1f MB (bancos %.1f MB) · disco estimado: %d GB\n", t/1e6, b/1e6, ((t-b)*3 + b*25)/1e9 + 20}'
+  exit 0
+fi
+mkdir -p "$ESTADO"; chmod 700 "$ESTADO"
+
+LOG=/var/log/atle/volta-total-$(date +%Y%m%d).log
+( umask 022; mkdir -p /var/log/atle ); touch "$LOG"; chmod 600 "$LOG"
+LOG_APT=/var/log/atle/volta-total-apt.log; LOG_DOCKER=/var/log/atle/volta-total-docker.log
+touch "$LOG_APT" "$LOG_DOCKER"; chmod 600 "$LOG_APT" "$LOG_DOCKER"
+exec > >(tee -a "$LOG") 2>&1
+echo "════ atle-volta-total $VT_VERSAO · $(date -Is) · $* ════"
+
+[ "$LIGAR" = 1 ] && { ligar; exit 0; }
+if [ "$SO_QUADRO" = 1 ]; then
+  [ -f "$ESTADO/modo-teste" ] && TESTE=1
+  [ -d "$ESTADO/foto-inv" ] && fv_inv
+  for k in $(ordem_das_chaves); do   # a saúde de novo (o resto do quadro vem da volta)
+    [ "$(quadro_de "$k" saude | cut -f1)" = verde ] || continue
+    saude_de "$k" || quadro "$k" saude vermelho "a saúde do atualizar.sh não respondeu agora ($(date +%H:%M))"
+  done
+  quadro_tela_e_html; exit 0
+fi
+
+if [ "$DE_NOVO" = 1 ]; then
+  if [ -n "$SO" ]; then rm -f "$ESTADO/feito/g.$SO."* "$ESTADO/sistemas/$SO"; else rm -rf "$ESTADO/feito" "$ESTADO/sistemas"; fi
+  echo "  (esqueci o que já tinha feito$([ -n "$SO" ] && echo " em $SO"); nada foi apagado da máquina)"
+fi
+if [ -f "$ESTADO/data" ] && [ "$(cat "$ESTADO/data")" != "$DATA_ATE" ] && [ "$DE_NOVO" = 0 ]; then
+  echo "🔴 esta volta começou com a foto «$(cat "$ESTADO/data")» e agora pediu «$DATA_ATE». Para trocar de foto: --de-novo"; exit 2
+fi
+echo "$DATA_ATE" > "$ESTADO/data"
+if [ -f "$ESTADO/modo" ] && [ "$(cat "$ESTADO/modo")" != "$MODO" ] && [ "$DE_NOVO" = 0 ]; then
+  echo "🔴 esta volta começou pelo caminho «$(cat "$ESTADO/modo")» e agora pediu «$MODO». Para trocar: --de-novo"; exit 2
+fi
+echo "$MODO" > "$ESTADO/modo"
+[ "$MODO" = foto ] && echo "  Caminho: a FOTO do restic (o principal). A reserva, os pacotes de cada sistema: --pacotes"
+if [ "$TESTE" = 1 ] || [ -f "$ESTADO/modo-teste" ]; then
+  TESTE=1; date -Is > "$ESTADO/modo-teste"
+  cat <<'X'
+
+  ██████████████████████████████████████████████████████████████████████████████████████████
+  ██   VPS DE TESTE (--teste)                                                             ██
+  ██   Os sistemas sobem com os dados da foto, mas NADA sai deles para a internet:        ██
+  ██   nenhum e-mail, SMS, WhatsApp, Meta, Asaas ou Telegram de verdade.                  ██
+  ██   Agendamentos e vigias DESLIGADOS. NÃO aponte o DNS para esta máquina.              ██
+  ██████████████████████████████████████████████████████████████████████████████████████████
+X
+fi
+
+for e in a b c d e f g h i; do
+  case "$e" in
+    a) etapa_a ;; b) etapa_b ;; c) etapa_c ;;
+    d) if [ "$MODO" = foto ]; then etapa_fd; else etapa_d; fi ;;
+    e) if [ "$MODO" = foto ]; then etapa_fe; else etapa_e; fi ;;
+    f) if [ "$MODO" = foto ]; then etapa_ff; else etapa_f; fi ;;
+    g) if [ "$MODO" = foto ]; then etapa_fg; else etapa_g; fi ;;
+    h) [ -z "$SO" ] && etapa_h ;; i) etapa_i ;;
+  esac
+  [ "$e" = "$ATE_ETAPA" ] && { echo; echo "  (parei depois da etapa $e, como pedido)"; break; }
+done
